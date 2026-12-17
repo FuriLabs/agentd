@@ -1,0 +1,13 @@
+[package]
+name = "furiai"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Shared AI sessions, provider adapters and tool execution for FuriOS applications"
+
+[dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
