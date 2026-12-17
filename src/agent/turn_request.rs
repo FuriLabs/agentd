@@ -46,8 +46,8 @@ impl<'a> TurnRequest<'a> {
         history: &mut impl HistoryWriter,
         timestamp_ms: impl FnMut() -> u64,
     ) -> Result<RunOutcome, RecordedTurnError> {
-        self.run_with_reply(coordinator, provider, history, timestamp_ms)
-            .map(|(outcome, _)| outcome)
+        TurnWorker::new(self, Turn::new(provider), history, timestamp_ms)
+            .run_to_completion(coordinator)
     }
 
     /// Runs a turn that may execute one tool with a call ID unused in the session's history.
@@ -61,20 +61,7 @@ impl<'a> TurnRequest<'a> {
         timestamp_ms: impl FnMut() -> u64,
     ) -> Result<RunOutcome, RecordedTurnError> {
         let turn = Turn::new(provider).with_tool(call_id, tool);
-        TurnWorker::new(self, turn, history, timestamp_ms)
-            .run_to_completion(coordinator)
-            .map(|(outcome, _)| outcome)
-    }
-
-    pub(super) fn run_with_reply(
-        self,
-        coordinator: &RunCoordinator,
-        provider: &mut impl Provider,
-        history: &mut impl HistoryWriter,
-        timestamp_ms: impl FnMut() -> u64,
-    ) -> Result<(RunOutcome, Option<String>), RecordedTurnError> {
-        TurnWorker::new(self, Turn::new(provider), history, timestamp_ms)
-            .run_to_completion(coordinator)
+        TurnWorker::new(self, turn, history, timestamp_ms).run_to_completion(coordinator)
     }
 }
 
@@ -83,7 +70,6 @@ struct TurnWorker<'a, H, Clock> {
     turn: Turn<'a>,
     history: &'a mut H,
     timestamp_ms: Clock,
-    saved_reply: Option<String>,
 }
 
 impl<H: HistoryWriter, Clock: FnMut() -> u64> RunWorker for TurnWorker<'_, H, Clock> {
@@ -125,10 +111,7 @@ impl<'a, H: HistoryWriter, Clock: FnMut() -> u64> TurnWorker<'a, H, Clock> {
             },
         );
         match result {
-            Ok(TurnOutcome::Reply(text)) => {
-                self.saved_reply = Some(text);
-                Ok(RunOutcome::Completed)
-            }
+            Ok(TurnOutcome::Reply(_)) => Ok(RunOutcome::Completed),
             Ok(TurnOutcome::Cancelled) => self.save_cancellation(),
             Err(TurnError::Provider(error)) => Err(RecordedTurnError::Provider(error)),
             Err(TurnError::Record(error)) => Err(error),
@@ -146,16 +129,15 @@ impl<'a, H: HistoryWriter, Clock: FnMut() -> u64> TurnWorker<'a, H, Clock> {
             turn,
             history,
             timestamp_ms,
-            saved_reply: None,
         }
     }
 
     fn run_to_completion(
         mut self,
         coordinator: &RunCoordinator,
-    ) -> Result<(RunOutcome, Option<String>), RecordedTurnError> {
+    ) -> Result<RunOutcome, RecordedTurnError> {
         match coordinator.run(self.request.session_id, self.request.run_id, &mut self) {
-            Ok(outcome) => Ok((outcome, self.saved_reply)),
+            Ok(outcome) => Ok(outcome),
             Err(RunError::Worker(error)) => Err(error),
             Err(RunError::Admission(error)) => Err(RecordedTurnError::Admission(error)),
             Err(RunError::AdmissionUnavailable) => Err(RecordedTurnError::AdmissionUnavailable),

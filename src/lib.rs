@@ -4,6 +4,7 @@ pub mod agent;
 pub mod conversation;
 mod errors;
 pub mod history;
+pub mod keyring;
 pub mod provider;
 pub mod providers;
 pub mod runs;

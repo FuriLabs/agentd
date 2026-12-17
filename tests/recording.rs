@@ -1,11 +1,11 @@
 //! Recording and cancellation barriers independent of transcript storage.
 
-use furiai::agent::{HistoryStage, RecordedTurnError, TurnRequest};
-use furiai::conversation::{AssistantPart, Message, ToolCallId, ToolOutcome, ToolRequest};
-use furiai::history::{HistoryEntry, HistoryWriteError, HistoryWriter};
-use furiai::provider::{Provider, ProviderError, ProviderReplyPart};
-use furiai::runs::{RunCoordinator, RunEvent, RunEventKind, RunId, RunOutcome, SessionId};
-use furiai::tools::ToolExecutor;
+use agentd::agent::{HistoryStage, RecordedTurnError, TurnRequest};
+use agentd::conversation::{AssistantPart, Message, ToolCallId, ToolOutcome, ToolRequest};
+use agentd::history::{HistoryEntry, HistoryWriteError, HistoryWriter};
+use agentd::provider::{Provider, ProviderError, ProviderReplyPart};
+use agentd::runs::{RunCoordinator, RunEvent, RunEventKind, RunId, RunOutcome, SessionId};
+use agentd::tools::ToolExecutor;
 
 struct FakeProvider {
     calls: usize,

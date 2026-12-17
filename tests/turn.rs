@@ -1,7 +1,7 @@
-use furiai::conversation::{Message, ToolCallId, ToolOutcome, ToolRequest};
-use furiai::provider::{Provider, ProviderError, ProviderReplyPart};
-use furiai::tools::ToolExecutor;
-use furiai::{Turn, TurnError};
+use agentd::conversation::{Message, ToolCallId, ToolOutcome, ToolRequest};
+use agentd::provider::{Provider, ProviderError, ProviderReplyPart};
+use agentd::tools::ToolExecutor;
+use agentd::{Turn, TurnError};
 
 struct RequestsTool;
 
