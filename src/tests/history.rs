@@ -1,0 +1,34 @@
+use crate::core::conversation::Message;
+use crate::core::history::HistoryEntry;
+use crate::engine::ports::history::{HistoryWriteError, HistoryWriter};
+use crate::engine::runs::{RunEvent, RunEventKind, RunId, RunOutcome, SessionId};
+
+#[derive(Default)]
+pub(crate) struct Records(pub(crate) Vec<HistoryEntry>);
+
+impl HistoryWriter for Records {
+    fn append(&mut self, entry: HistoryEntry) -> Result<(), HistoryWriteError> {
+        self.0.push(entry);
+        Ok(())
+    }
+}
+
+pub(crate) fn admitted(run_id: RunId, session_id: SessionId) -> HistoryEntry {
+    HistoryEntry::Lifecycle(RunEvent::new(run_id, session_id, RunEventKind::Admitted))
+}
+
+pub(crate) fn finished(run_id: RunId, session_id: SessionId, outcome: RunOutcome) -> HistoryEntry {
+    HistoryEntry::Lifecycle(RunEvent::new(
+        run_id,
+        session_id,
+        RunEventKind::Finished(outcome),
+    ))
+}
+
+pub(crate) fn conversation(session_id: SessionId, run_id: RunId, message: Message) -> HistoryEntry {
+    HistoryEntry::Conversation {
+        session_id,
+        run_id,
+        message,
+    }
+}

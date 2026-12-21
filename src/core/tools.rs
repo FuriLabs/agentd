@@ -1,0 +1,108 @@
+//! Built-in tools. Only enabled names can be resolved from a model request.
+
+use crate::configs::files::MAX_PATH_BYTES;
+use crate::configs::files::{DEFAULT_LINES, MAX_EDIT_BYTES, MAX_LINES, MAX_WRITE_BYTES};
+use serde_json::{Map, Value};
+use std::path::{Component, Path};
+
+/// A validated call borrowing its arguments from the request.
+pub(crate) enum FileOperation<'a> {
+    Read {
+        path: &'a Path,
+        offset: usize,
+        limit: usize,
+    },
+    List {
+        path: &'a Path,
+    },
+    Write {
+        path: &'a Path,
+        content: &'a str,
+    },
+    Edit {
+        path: &'a Path,
+        old: &'a str,
+        new: &'a str,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Read,
+    List,
+    Write,
+    Edit,
+    Which,
+    Shell,
+}
+
+impl Tool {
+    pub(crate) fn parse_arguments(self, args: &Map<String, Value>) -> Option<FileOperation<'_>> {
+        let text = |key: &str| args.get(key)?.as_str().filter(|s| !s.contains('\0'));
+        let number = |key: &str, default| match args.get(key) {
+            None => Some(default),
+            Some(value) => usize::try_from(value.as_u64()?).ok().filter(|n| *n > 0),
+        };
+        let path = Path::new(text("path")?);
+        if path.as_os_str().is_empty()
+            || path.as_os_str().len() > MAX_PATH_BYTES
+            || path.is_absolute()
+            || path.components().any(|part| part == Component::ParentDir)
+        {
+            return None;
+        }
+        match self {
+            Self::Read => {
+                if !args
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "path" | "offset" | "limit"))
+                {
+                    return None;
+                }
+                Some(FileOperation::Read {
+                    path,
+                    offset: number("offset", 1)?,
+                    limit: number("limit", DEFAULT_LINES).filter(|n| *n <= MAX_LINES)?,
+                })
+            }
+            Self::List if args.len() == 1 => Some(FileOperation::List { path }),
+            Self::Write if args.len() == 2 => {
+                let content = text("content")?;
+                (content.len() <= MAX_WRITE_BYTES).then_some(FileOperation::Write { path, content })
+            }
+            Self::Edit if args.len() == 3 => {
+                let old = text("old")?;
+                let new = text("new")?;
+                (!old.is_empty()
+                    && old != new
+                    && old.len() <= MAX_EDIT_BYTES
+                    && new.len() <= MAX_WRITE_BYTES)
+                    .then_some(FileOperation::Edit { path, old, new })
+            }
+            _ => None,
+        }
+    }
+
+    /// Brief model-facing description for the tool schema.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Read => "Read numbered lines, starting at line 1.",
+            Self::List => "List one directory. Use . for the workspace root.",
+            Self::Write => "Create a new text file without overwriting.",
+            Self::Edit => "Replace exactly one match in a text file.",
+            Self::Which => "Find sandbox executables.",
+            Self::Shell => "Run a sandbox command.",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::List => "list",
+            Self::Write => "write",
+            Self::Edit => "edit",
+            Self::Which => "which",
+            Self::Shell => "shell",
+        }
+    }
+}

@@ -1,0 +1,270 @@
+mod ollama;
+mod openai_compatible;
+
+use super::chat::AssistantReply;
+use super::{
+    ProviderAccount, ProviderProtocol, ollama::OllamaProvider,
+    openai_compatible::OpenAiCompatibleProvider,
+};
+use crate::adapters::execution::{WorkspaceAccess, files::Workspace};
+use crate::core::conversation::{AssistantPart, Message, ToolCallId, UserPart};
+use crate::core::tools::Tool;
+use crate::engine::agent::turn::TurnRequest;
+use crate::engine::ports::provider::{ConnectionError, Provider, ProviderError};
+use crate::engine::runs::{RunCoordinator, RunId, RunOutcome, SessionId};
+use crate::tests::history::{admitted, conversation, finished};
+use crate::tests::{chat_server::serve_tool_turn, history::Records, workspace::TestWorkspace};
+use serde_json::json;
+use std::fs::{self, File};
+
+#[test]
+fn ping_checks_the_exact_endpoint_without_sending_credentials() {
+    use super::chat_client::ChatClient;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://{}/custom/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut lines = BufReader::new(&socket).lines().map(Result::unwrap);
+        assert_eq!(
+            lines.next().unwrap(),
+            "HEAD /custom/v1/chat/completions HTTP/1.1"
+        );
+        for line in lines.take_while(|s| !s.is_empty()) {
+            assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
+        }
+        socket.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    let client = ChatClient::try_new().unwrap();
+    assert!(client.ping(&url).unwrap().reachable);
+    server.join().unwrap();
+    assert!(!client.ping(&url).unwrap().reachable);
+}
+
+#[test]
+fn invalid_or_ungranted_calls_fail_before_execution() {
+    let read = json!({"function":{"name":"read","arguments":{"path":"notes"}}});
+    for (calls, error) in [
+        (json!([read, read]), ProviderError::UnexpectedToolRequest),
+        (
+            json!([{"function":{"name":"write","arguments":{"path":"notes","content":"x"}}}]),
+            ProviderError::UnexpectedToolRequest,
+        ),
+        (
+            json!([{"function":{"name":"read","arguments":{"path":"../secret"}}}]),
+            ProviderError::InvalidReply,
+        ),
+        (
+            json!([{"function":{"name":"read","arguments":{"path":"notes","offset":0}}}]),
+            ProviderError::InvalidReply,
+        ),
+        (
+            json!([{"function":{"name":"read","arguments":[]}}]),
+            ProviderError::InvalidReply,
+        ),
+    ] {
+        let reply: AssistantReply =
+            serde_json::from_value(json!({"role":"assistant","tool_calls":calls})).unwrap();
+        let failure = reply
+            .into_parts(ProviderProtocol::Ollama, &[Tool::Read])
+            .unwrap_err();
+        assert_eq!(
+            std::mem::discriminant(&failure),
+            std::mem::discriminant(&error),
+            "{calls}"
+        );
+    }
+}
+
+#[test]
+fn openai_requires_a_call_id_and_json_object_arguments() {
+    for (id, arguments) in [
+        ("", r#"{"path":"notes"}"#),
+        ("call_1", "{"),
+        ("call_1", "[]"),
+    ] {
+        let reply: AssistantReply = serde_json::from_value(json!({
+            "role":"assistant","tool_calls":[{"type":"function","id":id,
+            "function":{"name":"read","arguments":arguments}}]
+        }))
+        .unwrap();
+        assert!(matches!(
+            reply.into_parts(ProviderProtocol::OpenAiCompatible, &[Tool::Read]),
+            Err(ProviderError::InvalidReply)
+        ));
+    }
+}
+
+#[test]
+fn writable_grant_advertises_strict_schemas_and_no_deferred_tools() {
+    let root = TestWorkspace::new();
+    let workspace = Workspace::new(
+        File::open(&root.0).unwrap().into(),
+        WorkspaceAccess::ReadWrite,
+    )
+    .unwrap();
+    use crate::engine::ports::tools::ToolExecutor;
+    let request = ProviderProtocol::Ollama
+        .chat_request("model", &[], workspace.tools(), None)
+        .unwrap();
+    let tools = request["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 4);
+    for (name, required) in [
+        ("read", json!(["path"])),
+        ("list", json!(["path"])),
+        ("write", json!(["path", "content"])),
+        ("edit", json!(["path", "old", "new"])),
+    ] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == name)
+            .unwrap();
+        let schema = &tool["function"]["parameters"];
+        assert_eq!(schema["required"], required);
+        assert_eq!(schema["additionalProperties"], false);
+    }
+}
+
+#[test]
+fn openai_returns_the_result_with_the_original_call_id() {
+    let call = json!({"id":"call_abc","type":"function","function":{"name":"read","arguments":r#"{"path":"notes"}"#}});
+    let requests = read_notes(
+        ProviderProtocol::OpenAiCompatible,
+        [
+            json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[call]}}]}),
+            json!({"choices":[{"message":{"role":"assistant","content":"Found it"}}]}),
+        ],
+    );
+    assert_eq!(requests[0]["parallel_tool_calls"], false);
+    assert_eq!(requests[1]["messages"][1]["tool_calls"][0], call);
+    assert_eq!(requests[1]["messages"][2]["tool_call_id"], "call_abc");
+}
+
+#[test]
+fn ollama_returns_the_result_with_the_tool_name_and_object_arguments() {
+    let call = json!({"function":{"name":"read","arguments":{"path":"notes"}}});
+    let requests = read_notes(
+        ProviderProtocol::Ollama,
+        [
+            json!({"done":true,"message":{"role":"assistant","content":"Checking","tool_calls":[call]}}),
+            json!({"done":true,"message":{"role":"assistant","content":"Found it"}}),
+        ],
+    );
+    assert_eq!(requests[1]["messages"][1]["content"], "Checking");
+    assert_eq!(
+        requests[1]["messages"][1]["tool_calls"][0]["function"],
+        call["function"]
+    );
+    assert_eq!(requests[1]["messages"][2]["tool_name"], "read");
+}
+
+fn read_notes(
+    protocol: ProviderProtocol,
+    replies: [serde_json::Value; 2],
+) -> Vec<serde_json::Value> {
+    let root = TestWorkspace::new();
+    fs::write(root.0.join("notes"), "tea").unwrap();
+    let mut workspace = Workspace::new(
+        File::open(&root.0).unwrap().into(),
+        WorkspaceAccess::ReadOnly,
+    )
+    .unwrap();
+    let (port, server) = serve_tool_turn("/api/chat", replies);
+    let mut provider: Box<dyn Provider> = match protocol {
+        ProviderProtocol::OpenAiCompatible => Box::new(
+            OpenAiCompatibleProvider::try_new(
+                &format!("http://127.0.0.1:{port}/api/chat"),
+                "model",
+                None,
+            )
+            .unwrap(),
+        ),
+        ProviderProtocol::Ollama => Box::new(OllamaProvider::try_new("model", port).unwrap()),
+    };
+    let mut history = Records::default();
+    let outcome = TurnRequest::new(SessionId::new(1), RunId::new(2), "Read notes")
+        .run_with_tool(
+            &RunCoordinator::default(),
+            &mut provider,
+            &mut history,
+            &mut workspace,
+            ToolCallId::new(3),
+        )
+        .unwrap();
+    assert_eq!(outcome, RunOutcome::Completed);
+    let requests = server.join().unwrap();
+    let tools = requests[0]["tools"].as_array().unwrap();
+    assert_eq!(
+        tools
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["read", "list"]
+    );
+    assert_eq!(requests[1]["messages"][2]["role"], "tool");
+    assert_eq!(requests[1]["messages"][2]["content"], "1: tea\n");
+    assert!(requests[1].get("tools").is_none());
+    requests
+}
+
+fn assert_recorded_reply(provider: &mut impl Provider, prompt: &str) {
+    let session_id = SessionId::new(8);
+    let run_id = RunId::new(9);
+    let mut history = Records::default();
+
+    let outcome = TurnRequest::new(session_id, run_id, prompt).run(
+        &RunCoordinator::default(),
+        provider,
+        &mut history,
+    );
+
+    assert_eq!(outcome.unwrap(), RunOutcome::Completed);
+    let records = history.0;
+    let expected = [
+        admitted(run_id, session_id),
+        conversation(
+            session_id,
+            run_id,
+            Message::User(vec![UserPart::Text(prompt.into())]),
+        ),
+        conversation(
+            session_id,
+            run_id,
+            Message::Assistant(vec![AssistantPart::Text("A short menu.".into())]),
+        ),
+        finished(run_id, session_id, RunOutcome::Completed),
+    ];
+    assert_eq!(records, expected);
+}
+
+#[test]
+fn account_endpoints_require_safe_urls_but_allow_local_http() {
+    assert!(ProviderAccount::new("http://127.0.0.1:1234/chat", "work").is_ok());
+    for endpoint in [
+        "https://user:password@example.com/chat",
+        "https://example.com/chat?token=placeholder",
+        "https://example.com/chat#fragment",
+        "file:///chat",
+        "http://example.org/chat",
+        "https://example.org/chat\n",
+    ] {
+        assert!(matches!(
+            ProviderAccount::new(endpoint, "default"),
+            Err(ConnectionError::InvalidEndpoint)
+        ));
+    }
+}
+
+#[test]
+fn invalid_profile_ids_are_rejected() {
+    for profile in ["", " ", "work ", "work\0other"] {
+        assert!(matches!(
+            ProviderAccount::new("https://example.com/chat", profile,),
+            Err(ConnectionError::InvalidProfile)
+        ));
+    }
+}
