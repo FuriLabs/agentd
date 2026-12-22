@@ -1,23 +1,39 @@
 //! Recording and cancellation barriers independent of transcript storage.
 
-use crate::core::conversation::{AssistantPart, Message, ToolCallId, ToolOutcome, ToolRequest};
+use crate::core::conversation::{AssistantPart, Message, ToolOutcome, ToolRequest};
 use crate::core::history::{HistoryEntry, HistoryRecord};
-use crate::engine::conversation::{Conversation, ConversationError, HistoryStage, Turn};
+use crate::engine::conversation::{Conversation, ConversationError, HistoryStage, TurnInput};
 use crate::engine::ports::history::{HistoryWriteError, Journal};
 use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart};
 use crate::engine::ports::tools::ToolExecutor;
 use crate::engine::runs::{RunCoordinator, RunEvent, RunEventKind, RunId, RunOutcome, SessionId};
-use crate::tests::history::{admitted, finished};
+use crate::tests::history::{admitted, finished, input};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+#[derive(Clone, Default)]
+struct Calls(Arc<AtomicUsize>);
+
+impl Calls {
+    fn record(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+    fn count(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
 
 struct FakeProvider {
-    calls: usize,
+    calls: Calls,
     response: Result<ProviderReplyPart, ProviderError>,
 }
 
 impl Default for FakeProvider {
     fn default() -> Self {
         Self {
-            calls: 0,
+            calls: Calls::default(),
             response: Ok(ProviderReplyPart::Text("Hello".into())),
         }
     }
@@ -26,7 +42,7 @@ impl Default for FakeProvider {
 impl FakeProvider {
     fn requesting_tool() -> Self {
         Self {
-            calls: 0,
+            calls: Calls::default(),
             response: Ok(ProviderReplyPart::ToolRequest {
                 name: "count_items".into(),
                 arguments: Default::default(),
@@ -37,19 +53,23 @@ impl FakeProvider {
 
 impl Provider for FakeProvider {
     fn complete(&mut self, _: &[Message]) -> Result<Vec<ProviderReplyPart>, ProviderError> {
-        self.calls += 1;
+        self.calls.record();
         self.response.clone().map(|part| vec![part])
     }
 }
 
-#[derive(Default)]
-struct CountingTool {
-    calls: usize,
+struct CountingTool(Calls);
+
+fn counting_turn() -> (TurnInput, Calls) {
+    let calls = Calls::default();
+    let mut turn = input("Count the items.");
+    turn.tools = Some(Box::new(CountingTool(calls.clone())));
+    (turn, calls)
 }
 
 impl ToolExecutor for CountingTool {
     fn execute(&mut self, _: &ToolRequest) -> ToolOutcome {
-        self.calls += 1;
+        self.0.record();
         ToolOutcome::Succeeded("2".into())
     }
 }
@@ -101,7 +121,8 @@ fn a_failed_prompt_write_stops_before_the_provider_and_releases_the_session() {
     let coordinator = RunCoordinator::default();
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
-    let mut provider = FakeProvider::default();
+    let provider = FakeProvider::default();
+    let calls = provider.calls.clone();
     let history = RecordingHistory {
         before_write: |entry: &HistoryEntry| {
             if is_prompt(entry) {
@@ -112,7 +133,9 @@ fn a_failed_prompt_write_stops_before_the_provider_and_releases_the_session() {
         saved: Vec::new(),
     };
     let mut chat = Conversation::new(session_id, history, Default::default());
-    let result = Turn::new(&mut chat, run_id, &mut provider).run_test_turn(&coordinator, "Hello");
+    let result = chat.send(&coordinator, run_id, input("Hello"), |_| {
+        Ok(Box::new(provider))
+    });
 
     assert!(matches!(
         result,
@@ -122,12 +145,16 @@ fn a_failed_prompt_write_stops_before_the_provider_and_releases_the_session() {
             ..
         })
     ));
-    assert_eq!(provider.calls, 0);
+    assert_eq!(calls.count(), 0);
     assert_eq!(chat.storage.saved, [admitted(run_id, session_id)]);
-    assert!(chat.requires_reopen);
+    let blocked = chat.send(&coordinator, RunId::new(10), input("Retry"), |_| {
+        panic!("must reopen before connecting")
+    });
+    assert!(matches!(blocked, Err(ConversationError::Closed)));
     let mut reopened = Conversation::new(session_id, chat.storage, Default::default());
-    let retry = Turn::new(&mut reopened, RunId::new(10), &mut provider)
-        .run_test_turn(&coordinator, "New turn");
+    let retry = reopened.send(&coordinator, RunId::new(10), input("New turn"), |_| {
+        Ok(Box::new(FakeProvider::default()))
+    });
     assert!(matches!(
         retry,
         Err(ConversationError::History {
@@ -142,7 +169,8 @@ fn cancellation_before_the_provider_is_saved_and_skips_the_request() {
     let coordinator = RunCoordinator::default();
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
-    let mut provider = FakeProvider::default();
+    let provider = FakeProvider::default();
+    let calls = provider.calls.clone();
     let history = RecordingHistory {
         before_write: |entry: &HistoryEntry| {
             if is_prompt(entry) {
@@ -154,10 +182,12 @@ fn cancellation_before_the_provider_is_saved_and_skips_the_request() {
     };
 
     let mut chat = Conversation::new(session_id, history, Default::default());
-    let outcome = Turn::new(&mut chat, run_id, &mut provider).run_test_turn(&coordinator, "Hello");
+    let outcome = chat.send(&coordinator, run_id, input("Hello"), |_| {
+        Ok(Box::new(provider))
+    });
 
-    assert_eq!(outcome.unwrap(), RunOutcome::Cancelled);
-    assert_eq!(provider.calls, 0);
+    assert!(matches!(outcome, Err(ConversationError::Cancelled)));
+    assert_eq!(calls.count(), 0);
     assert_eq!(
         chat.storage.saved[2..],
         [
@@ -186,8 +216,9 @@ fn a_failed_final_write_never_announces_completion() {
         saved: Vec::new(),
     };
     let mut chat = Conversation::new(session, history, Default::default());
-    let result = Turn::new(&mut chat, run, &mut FakeProvider::default())
-        .run_test_turn(&coordinator, "Hello");
+    let result = chat.send(&coordinator, run, input("Hello"), |_| {
+        Ok(Box::new(FakeProvider::default()))
+    });
 
     assert!(matches!(
         result,
@@ -211,7 +242,7 @@ fn a_failed_final_write_preserves_the_original_provider_error() {
     let coordinator = RunCoordinator::default();
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
-    let mut provider = FakeProvider {
+    let provider = FakeProvider {
         response: Err(ProviderError::Rejected),
         ..FakeProvider::default()
     };
@@ -227,7 +258,9 @@ fn a_failed_final_write_preserves_the_original_provider_error() {
     };
 
     let mut chat = Conversation::new(session_id, history, Default::default());
-    let result = Turn::new(&mut chat, run_id, &mut provider).run_test_turn(&coordinator, "Hello");
+    let result = chat.send(&coordinator, run_id, input("Hello"), |_| {
+        Ok(Box::new(provider))
+    });
 
     assert!(matches!(
         result,
@@ -244,14 +277,16 @@ fn a_text_only_turn_reports_a_provider_request_for_a_tool_as_failure() {
     let coordinator = RunCoordinator::default();
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
-    let mut provider = FakeProvider::requesting_tool();
+    let provider = FakeProvider::requesting_tool();
     let history = RecordingHistory {
         before_write: |_: &HistoryEntry| Ok(()),
         saved: Vec::new(),
     };
 
     let mut chat = Conversation::new(session_id, history, Default::default());
-    let result = Turn::new(&mut chat, run_id, &mut provider).run_test_turn(&coordinator, "Hello");
+    let result = chat.send(&coordinator, run_id, input("Hello"), |_| {
+        Ok(Box::new(provider))
+    });
 
     assert!(matches!(
         result,
@@ -285,17 +320,14 @@ fn a_rejected_tool_write_preserves_the_storage_cause_and_blocks_execution() {
         saved: Vec::new(),
     };
     let mut chat = Conversation::new(SessionId::new(8), history, Default::default());
-    let mut tool = CountingTool::default();
-    let error = Turn::new(
-        &mut chat,
-        RunId::new(9),
-        &mut FakeProvider::requesting_tool(),
-    )
-    .with_tool(ToolCallId::new(72), &mut tool)
-    .run_test_turn(&RunCoordinator::default(), "Count")
-    .unwrap_err();
+    let (turn, tool_calls) = counting_turn();
+    let error = chat
+        .send(&RunCoordinator::default(), RunId::new(9), turn, |_| {
+            Ok(Box::new(FakeProvider::requesting_tool()))
+        })
+        .unwrap_err();
 
-    assert_eq!(tool.calls, 0);
+    assert_eq!(tool_calls.count(), 0);
     assert_eq!(
         error.to_string(),
         "could not confirm saving the tool request: the write may be incomplete"
@@ -350,8 +382,9 @@ fn assert_tool_history_failure(
     expected_tool_calls: usize,
 ) {
     let coordinator = RunCoordinator::default();
-    let mut provider = FakeProvider::requesting_tool();
-    let mut tool = CountingTool::default();
+    let provider = FakeProvider::requesting_tool();
+    let provider_calls = provider.calls.clone();
+    let (turn, tool_calls) = counting_turn();
     let mut write_failed = false;
     let history = RecordingHistory {
         before_write: |entry: &HistoryEntry| {
@@ -369,9 +402,9 @@ fn assert_tool_history_failure(
     };
 
     let mut chat = Conversation::new(SessionId::new(8), history, Default::default());
-    let outcome = Turn::new(&mut chat, RunId::new(9), &mut provider)
-        .with_tool(ToolCallId::new(72), &mut tool)
-        .run_test_turn(&coordinator, "Count the items.");
+    let outcome = chat.send(&coordinator, RunId::new(9), turn, |_| {
+        Ok(Box::new(provider))
+    });
 
     assert!(matches!(outcome, Err(ConversationError::History {
             stage: actual,
@@ -379,8 +412,8 @@ fn assert_tool_history_failure(
         }) if actual == stage
     ));
     assert!(write_failed, "{stage:?} was never written");
-    assert_eq!(tool.calls, expected_tool_calls);
-    assert_eq!(provider.calls, 1);
+    assert_eq!(tool_calls.count(), expected_tool_calls);
+    assert_eq!(provider_calls.count(), 1);
     assert!(coordinator.live_runs().unwrap().is_empty());
 }
 
@@ -389,8 +422,9 @@ fn cancellation_after_the_tool_result_is_saved_skips_the_final_provider_call() {
     let coordinator = RunCoordinator::default();
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
-    let mut provider = FakeProvider::requesting_tool();
-    let mut tool = CountingTool::default();
+    let provider = FakeProvider::requesting_tool();
+    let provider_calls = provider.calls.clone();
+    let (turn, tool_calls) = counting_turn();
     let history = RecordingHistory {
         before_write: |entry: &HistoryEntry| {
             if matches!(
@@ -408,13 +442,11 @@ fn cancellation_after_the_tool_result_is_saved_skips_the_final_provider_call() {
     };
 
     let mut chat = Conversation::new(session_id, history, Default::default());
-    let outcome = Turn::new(&mut chat, run_id, &mut provider)
-        .with_tool(ToolCallId::new(72), &mut tool)
-        .run_test_turn(&coordinator, "Count the items.");
+    let outcome = chat.send(&coordinator, run_id, turn, |_| Ok(Box::new(provider)));
 
-    assert_eq!(outcome.unwrap(), RunOutcome::Cancelled);
-    assert_eq!(tool.calls, 1);
-    assert_eq!(provider.calls, 1);
+    assert!(matches!(outcome, Err(ConversationError::Cancelled)));
+    assert_eq!(tool_calls.count(), 1);
+    assert_eq!(provider_calls.count(), 1);
     assert!(chat.storage.saved.ends_with(&[
         cancellation_requested(run_id, session_id),
         finished(run_id, session_id, RunOutcome::Cancelled),
@@ -426,17 +458,15 @@ fn a_second_tool_request_is_rejected_without_running_it() {
     let coordinator = RunCoordinator::default();
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
-    let mut provider = FakeProvider::requesting_tool();
-    let mut tool = CountingTool::default();
+    let provider = FakeProvider::requesting_tool();
+    let (turn, tool_calls) = counting_turn();
     let history = RecordingHistory {
         before_write: |_: &HistoryEntry| Ok(()),
         saved: Vec::new(),
     };
 
     let mut chat = Conversation::new(session_id, history, Default::default());
-    let outcome = Turn::new(&mut chat, run_id, &mut provider)
-        .with_tool(ToolCallId::new(72), &mut tool)
-        .run_test_turn(&coordinator, "Count the items.");
+    let outcome = chat.send(&coordinator, run_id, turn, |_| Ok(Box::new(provider)));
 
     assert!(matches!(
         outcome,
@@ -444,6 +474,6 @@ fn a_second_tool_request_is_rejected_without_running_it() {
             ProviderError::UnexpectedToolRequest
         ))
     ));
-    assert_eq!(tool.calls, 1);
+    assert_eq!(tool_calls.count(), 1);
     assert_eq!(chat.storage.saved.last(), Some(&failed(run_id, session_id)));
 }

@@ -1,7 +1,8 @@
 //! Application workflow tests.
 
-use crate::tests::history::{Records, admitted, conversation, finished};
+use crate::tests::history::{Records, admitted, conversation, finished, input};
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use serde_json::Map;
 
@@ -9,29 +10,33 @@ use crate::core::conversation::{
     AssistantPart, Message, ToolCallId, ToolOutcome, ToolRequest, ToolResult, UserPart,
 };
 use crate::core::history::HistoryEntry;
-use crate::engine::conversation::{Conversation, Turn};
+use crate::engine::conversation::Conversation;
 use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart};
 use crate::engine::ports::tools::ToolExecutor;
 use crate::engine::runs::{RunCoordinator, RunEvent, RunEventKind, RunId, RunOutcome, SessionId};
 
 struct FakeProvider {
-    requests: Vec<Vec<Message>>,
-    response: Result<Vec<ProviderReplyPart>, ProviderError>,
+    requests: Arc<Mutex<Vec<Vec<Message>>>>,
+    replies: VecDeque<Vec<ProviderReplyPart>>,
 }
 
-impl Default for FakeProvider {
-    fn default() -> Self {
+impl FakeProvider {
+    fn new(replies: impl Into<VecDeque<Vec<ProviderReplyPart>>>) -> Self {
         Self {
-            requests: Vec::new(),
-            response: Ok(vec![ProviderReplyPart::Text("A short menu.".into())]),
+            requests: Default::default(),
+            replies: replies.into(),
         }
+    }
+
+    fn text(reply: &str) -> Self {
+        Self::new([vec![ProviderReplyPart::Text(reply.into())]])
     }
 }
 
 impl Provider for FakeProvider {
     fn complete(&mut self, messages: &[Message]) -> Result<Vec<ProviderReplyPart>, ProviderError> {
-        self.requests.push(messages.to_vec());
-        self.response.clone()
+        self.requests.lock().unwrap().push(messages.to_vec());
+        Ok(self.replies.pop_front().expect("unexpected provider call"))
     }
 }
 
@@ -40,13 +45,11 @@ fn empty_provider_output_records_failure_instead_of_a_completed_exchange() {
     let session = SessionId::new(8);
     let run = RunId::new(9);
     for parts in [vec![], vec![ProviderReplyPart::Text(String::new())]] {
-        let mut provider = FakeProvider {
-            response: Ok(parts),
-            ..Default::default()
-        };
+        let provider = FakeProvider::new([parts]);
         let mut chat = Conversation::new(session, Records::default(), Default::default());
-        let result = Turn::new(&mut chat, run, &mut provider)
-            .run_test_turn(&RunCoordinator::default(), "Hello");
+        let result = chat.send(&RunCoordinator::default(), run, input("Hello"), |_| {
+            Ok(Box::new(provider))
+        });
         assert!(result.is_err());
         assert_eq!(
             chat.storage.0,
@@ -68,14 +71,17 @@ fn one_text_turn_is_saved_in_order() {
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
     let coordinator = RunCoordinator::default();
-    let mut provider = FakeProvider::default();
+    let provider = FakeProvider::text("A short menu.");
+    let requests = provider.requests.clone();
     let mut chat = Conversation::new(session_id, Records::default(), Default::default());
 
     let prompt = "Build a café menu.";
-    let outcome = Turn::new(&mut chat, run_id, &mut provider).run_test_turn(&coordinator, prompt);
-    assert_eq!(outcome.unwrap(), RunOutcome::Completed);
+    let outcome = chat.send(&coordinator, run_id, input(prompt), |_| {
+        Ok(Box::new(provider))
+    });
+    assert_eq!(outcome.unwrap(), "A short menu.");
     assert_eq!(
-        provider.requests,
+        *requests.lock().unwrap(),
         [vec![Message::User(vec![UserPart::Text(prompt.into())])]]
     );
     assert!(coordinator.live_runs().unwrap().is_empty());
@@ -101,22 +107,27 @@ fn one_text_turn_is_saved_in_order() {
 fn a_follow_up_sends_selected_messages_without_saving_them_twice() {
     let session_id = SessionId::new(8);
     let coordinator = RunCoordinator::default();
-    let mut provider = FakeProvider::default();
     let mut chat = Conversation::new(session_id, Records::default(), Default::default());
-    let first_turn = Turn::new(&mut chat, RunId::new(9), &mut provider)
-        .run_test_turn(&coordinator, "Build a café menu.");
-    assert_eq!(first_turn.unwrap(), RunOutcome::Completed);
+    let first_turn = chat.send(
+        &coordinator,
+        RunId::new(9),
+        input("Build a café menu."),
+        |_| Ok(Box::new(FakeProvider::text("A short menu."))),
+    );
+    assert_eq!(first_turn.unwrap(), "A short menu.");
 
-    let mut provider = FakeProvider {
-        response: Ok(vec![ProviderReplyPart::Text("Tea and coffee.".into())]),
-        ..FakeProvider::default()
-    };
-    let follow_up = Turn::new(&mut chat, RunId::new(10), &mut provider)
-        .run_test_turn(&coordinator, "What should it serve?");
-    assert_eq!(follow_up.unwrap(), RunOutcome::Completed);
+    let provider = FakeProvider::text("Tea and coffee.");
+    let requests = provider.requests.clone();
+    let follow_up = chat.send(
+        &coordinator,
+        RunId::new(10),
+        input("What should it serve?"),
+        |_| Ok(Box::new(provider)),
+    );
+    assert_eq!(follow_up.unwrap(), "Tea and coffee.");
     let follow_up_prompt = Message::User(vec![UserPart::Text("What should it serve?".into())]);
     assert_eq!(
-        provider.requests,
+        *requests.lock().unwrap(),
         [vec![
             Message::User(vec![UserPart::Text("Build a café menu.".into())]),
             Message::Assistant(vec![AssistantPart::Text("A short menu.".into())]),
@@ -131,33 +142,6 @@ fn a_follow_up_sends_selected_messages_without_saving_them_twice() {
     );
 }
 
-struct ToolTurnProvider {
-    replies: VecDeque<Vec<ProviderReplyPart>>,
-    requests: Vec<Vec<Message>>,
-}
-
-impl ToolTurnProvider {
-    fn counting_turn(final_reply: Vec<ProviderReplyPart>) -> Self {
-        Self {
-            replies: VecDeque::from([
-                vec![
-                    ProviderReplyPart::Text("I'll count them.".into()),
-                    count_items_request(),
-                ],
-                final_reply,
-            ]),
-            requests: Vec::new(),
-        }
-    }
-}
-
-impl Provider for ToolTurnProvider {
-    fn complete(&mut self, messages: &[Message]) -> Result<Vec<ProviderReplyPart>, ProviderError> {
-        self.requests.push(messages.to_vec());
-        Ok(self.replies.pop_front().expect("unexpected provider call"))
-    }
-}
-
 fn count_items_request() -> ProviderReplyPart {
     ProviderReplyPart::ToolRequest {
         name: "count_items".into(),
@@ -167,12 +151,12 @@ fn count_items_request() -> ProviderReplyPart {
 
 #[derive(Default)]
 struct CountItems {
-    requests: Vec<ToolRequest>,
+    requests: Arc<Mutex<Vec<ToolRequest>>>,
 }
 
 impl ToolExecutor for CountItems {
     fn execute(&mut self, request: &ToolRequest) -> ToolOutcome {
-        self.requests.push(request.clone());
+        self.requests.lock().unwrap().push(request.clone());
         assert_eq!(request.name(), "count_items");
         let items = request.arguments()["items"].as_array().unwrap();
         ToolOutcome::Succeeded(items.len().to_string())
@@ -183,25 +167,35 @@ impl ToolExecutor for CountItems {
 fn one_tool_call_returns_its_saved_result_in_order() {
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
-    let call_id = ToolCallId::new(72);
+    let call_id = ToolCallId::new(1);
     let prompt = "Count the items.";
     let coordinator = RunCoordinator::default();
-    let mut provider =
-        ToolTurnProvider::counting_turn(vec![ProviderReplyPart::Text("Two.".into())]);
-    let mut tool = CountItems::default();
+    let provider = FakeProvider::new([
+        vec![
+            ProviderReplyPart::Text("I'll count them.".into()),
+            count_items_request(),
+        ],
+        vec![ProviderReplyPart::Text("Two.".into())],
+    ]);
+    let requests = provider.requests.clone();
+    let tool = CountItems::default();
+    let tool_requests = tool.requests.clone();
+    let mut turn = input(prompt);
+    turn.tools = Some(Box::new(tool));
     let mut chat = Conversation::new(session_id, Records::default(), Default::default());
 
-    let outcome = Turn::new(&mut chat, run_id, &mut provider)
-        .with_tool(call_id, &mut tool)
-        .run_test_turn(&coordinator, prompt);
+    let outcome = chat.send(&coordinator, run_id, turn, |_| Ok(Box::new(provider)));
 
-    assert_eq!(outcome.unwrap(), RunOutcome::Completed);
+    assert_eq!(outcome.unwrap(), "Two.");
     let request = ToolRequest::new(
         call_id,
         "count_items".into(),
         Map::from_iter([("items".into(), serde_json::json!(["tea", "coffee"]))]),
     );
-    assert_eq!(tool.requests, std::slice::from_ref(&request));
+    assert_eq!(
+        *tool_requests.lock().unwrap(),
+        std::slice::from_ref(&request)
+    );
     let prompt_message = Message::User(vec![UserPart::Text(prompt.into())]);
     let assistant_request = Message::Assistant(vec![
         AssistantPart::Text("I'll count them.".into()),
@@ -209,7 +203,7 @@ fn one_tool_call_returns_its_saved_result_in_order() {
     ]);
     let result = Message::ToolResult(ToolResult::new(call_id, ToolOutcome::Succeeded("2".into())));
     assert_eq!(
-        provider.requests,
+        *requests.lock().unwrap(),
         [
             vec![prompt_message.clone()],
             vec![

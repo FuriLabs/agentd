@@ -9,7 +9,7 @@ use crate::core::runs::{RunEvent, RunEventKind};
 use crate::engine::ports::history::HistoryWriteError;
 use crate::engine::ports::provider::ConnectionError;
 use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart};
-use crate::tests::history::{admitted, conversation, finished};
+use crate::tests::history::{admitted, conversation, finished, input};
 
 struct Ephemeral;
 
@@ -19,17 +19,6 @@ impl Journal for Ephemeral {
     }
     fn append(&mut self, _: &HistoryRecord) -> Result<(), HistoryWriteError> {
         Ok(())
-    }
-}
-
-fn input(prompt: &str) -> TurnInput {
-    TurnInput {
-        model: "test".into(),
-        prompt: prompt.into(),
-        share_history: true,
-        context: vec![],
-        tools: None,
-        take_amendment: None,
     }
 }
 

@@ -10,16 +10,16 @@ use crate::engine::ports::tools::ToolExecutor;
 use crate::engine::runs::{RunCancellation, RunEvent, RunEventKind, RunId, RunOutcome};
 
 /// One provider exchange with an optional, single-use tool executor.
-pub(crate) struct Turn<'a, S> {
+pub(super) struct Turn<'a, S> {
     conversation: &'a mut Conversation<S>,
     run_id: RunId,
     provider: &'a mut dyn Provider,
-    tool: Option<(ToolCallId, &'a mut dyn ToolExecutor)>,
+    tool: Option<(ToolCallId, Box<dyn ToolExecutor + Send>)>,
     take_amendment: Option<TakeAmendment>,
 }
 
 impl<'a, S: Journal> Turn<'a, S> {
-    pub(crate) fn new(
+    pub(super) fn new(
         conversation: &'a mut Conversation<S>,
         run_id: RunId,
         provider: &'a mut dyn Provider,
@@ -33,48 +33,34 @@ impl<'a, S: Journal> Turn<'a, S> {
         }
     }
 
-    pub(crate) fn with_tool(mut self, id: ToolCallId, executor: &'a mut dyn ToolExecutor) -> Self {
-        self.tool = Some((id, executor));
-        self
-    }
-
     pub(super) fn with_options(
         mut self,
-        tools: Option<&'a mut (dyn ToolExecutor + Send + 'static)>,
+        tools: Option<Box<dyn ToolExecutor + Send>>,
         take_amendment: Option<TakeAmendment>,
     ) -> Self {
         self.take_amendment = take_amendment;
-        if let Some(executor) = tools {
+        self.tool = tools.map(|executor| {
             // The next admission sequence is unique across reopenings.
             let sequence = self.conversation.history.sequence.saturating_add(1);
-            self = self.with_tool(ToolCallId::new(sequence), executor);
-        }
+            (ToolCallId::new(sequence), executor)
+        });
         self
     }
 
     pub(super) fn run(
-        self,
+        mut self,
         prompt: String,
         context: &mut PreparedContext,
         cancel: &RunCancellation<'_>,
     ) -> Result<RunOutcome, ConversationError> {
-        let mut prior = self
+        let mut messages = self
             .conversation
             .history
             .recent_messages(context.remaining_bytes());
-        prior.extend(context.reference.take());
-        self.run_with_history(prompt, prior, Some(context), cancel)
-    }
+        messages.extend(context.reference.take());
 
-    fn run_with_history(
-        mut self,
-        prompt: String,
-        mut messages: Vec<Message>,
-        context: Option<&mut PreparedContext>,
-        cancel: &RunCancellation<'_>,
-    ) -> Result<RunOutcome, ConversationError> {
         self.record_event(HistoryStage::Admission, RunEventKind::Admitted)?;
-        self.append_prompt(&mut messages, prompt, context)?;
+        self.append_prompt(&mut messages, prompt, Some(context))?;
         let outcome = match self.exchange(messages, cancel) {
             Ok(outcome) => outcome,
             Err(ConversationError::Provider(provider_error)) => {
@@ -185,8 +171,9 @@ impl<'a, S: Journal> Turn<'a, S> {
         if let Some(text) = amendment {
             // Supersede the draft or proposed tool call before executing it.
             self.append_prompt(&mut messages, text, None)?;
-        } else if let (Some((_, executor)), Some(request)) = (executor, request) {
-            let Some(result) = self.execute_tool(&parts, request, executor, cancel)? else {
+        } else if let (Some((_, mut executor)), Some(request)) = (executor, request) {
+            let Some(result) = self.execute_tool(&parts, request, executor.as_mut(), cancel)?
+            else {
                 return Ok(RunOutcome::Cancelled);
             };
             messages.extend([Message::Assistant(parts), result]);

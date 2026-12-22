@@ -14,11 +14,11 @@ fn openai_compatible_reply_is_saved_in_order() {
         r#"{"choices":[{"message":{"role":"assistant","content":"A short menu."}}]}"#,
     );
     let endpoint = format!("http://127.0.0.1:{port}/api/v1/chat/completions");
-    let mut provider =
+    let provider =
         OpenAiCompatibleProvider::try_new(&endpoint, "vendor/model", Some("test-token".into()))
             .unwrap();
 
-    super::assert_recorded_reply(&mut provider, "Build a café menu.");
+    super::assert_recorded_reply(provider, "Build a café menu.");
     server.join().unwrap();
 }
 

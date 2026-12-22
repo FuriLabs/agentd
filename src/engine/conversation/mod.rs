@@ -12,7 +12,7 @@ mod writer;
 use context::PreparedContext;
 pub use errors::{ConversationError, HistoryStage};
 pub use history::ConversationHistory;
-pub(crate) use turn::Turn;
+use turn::Turn;
 
 use std::collections::BTreeMap;
 
@@ -102,7 +102,7 @@ impl<S: Journal> Conversation<S> {
         &mut self,
         runs: &RunCoordinator,
         run: RunId,
-        mut input: TurnInput,
+        input: TurnInput,
         connect: impl FnOnce(&str) -> Result<Box<dyn Provider>, ConnectionError>,
     ) -> Result<String, ConversationError> {
         if self.requires_reopen {
@@ -122,7 +122,7 @@ impl<S: Journal> Conversation<S> {
                 return Ok(RunOutcome::Cancelled);
             }
             Turn::new(self, run, provider.as_mut())
-                .with_options(input.tools.as_deref_mut(), input.take_amendment)
+                .with_options(input.tools, input.take_amendment)
                 .run(input.prompt, &mut context, cancel)
         })?;
         self.completed_reply(outcome)

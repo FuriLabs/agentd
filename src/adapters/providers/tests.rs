@@ -7,12 +7,12 @@ use super::{
     openai_compatible::OpenAiCompatibleProvider,
 };
 use crate::adapters::execution::{WorkspaceAccess, files::Workspace};
-use crate::core::conversation::{AssistantPart, Message, ToolCallId, UserPart};
+use crate::core::conversation::{AssistantPart, Message, UserPart};
 use crate::core::tools::Tool;
-use crate::engine::conversation::{Conversation, Turn};
+use crate::engine::conversation::Conversation;
 use crate::engine::ports::provider::{ConnectionError, Provider, ProviderError};
 use crate::engine::runs::{RunCoordinator, RunId, RunOutcome, SessionId};
-use crate::tests::history::{admitted, conversation, finished};
+use crate::tests::history::{admitted, conversation, finished, input};
 use crate::tests::{chat_server::serve_tool_turn, history::Records, workspace::TestWorkspace};
 use serde_json::json;
 use std::fs::{self, File};
@@ -168,13 +168,13 @@ fn read_notes(
 ) -> Vec<serde_json::Value> {
     let root = TestWorkspace::new();
     fs::write(root.0.join("notes"), "tea").unwrap();
-    let mut workspace = Workspace::new(
+    let workspace = Workspace::new(
         File::open(&root.0).unwrap().into(),
         WorkspaceAccess::ReadOnly,
     )
     .unwrap();
     let (port, server) = serve_tool_turn("/api/chat", replies);
-    let mut provider: Box<dyn Provider> = match protocol {
+    let provider: Box<dyn Provider> = match protocol {
         ProviderProtocol::OpenAiCompatible => Box::new(
             OpenAiCompatibleProvider::try_new(
                 &format!("http://127.0.0.1:{port}/api/chat"),
@@ -186,11 +186,14 @@ fn read_notes(
         ProviderProtocol::Ollama => Box::new(OllamaProvider::try_new("model", port).unwrap()),
     };
     let mut chat = Conversation::new(SessionId::new(1), Records::default(), Default::default());
-    let outcome = Turn::new(&mut chat, RunId::new(2), &mut provider)
-        .with_tool(ToolCallId::new(3), &mut workspace)
-        .run_test_turn(&RunCoordinator::default(), "Read notes")
+    let mut turn = input("Read notes");
+    turn.tools = Some(Box::new(workspace));
+    let reply = chat
+        .send(&RunCoordinator::default(), RunId::new(2), turn, |_| {
+            Ok(provider)
+        })
         .unwrap();
-    assert_eq!(outcome, RunOutcome::Completed);
+    assert_eq!(reply, "Found it");
     let requests = server.join().unwrap();
     let tools = requests[0]["tools"].as_array().unwrap();
     assert_eq!(
@@ -206,15 +209,17 @@ fn read_notes(
     requests
 }
 
-fn assert_recorded_reply(provider: &mut impl Provider, prompt: &str) {
+fn assert_recorded_reply(provider: impl Provider + 'static, prompt: &str) {
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
     let mut chat = Conversation::new(session_id, Records::default(), Default::default());
 
-    let outcome =
-        Turn::new(&mut chat, run_id, provider).run_test_turn(&RunCoordinator::default(), prompt);
-
-    assert_eq!(outcome.unwrap(), RunOutcome::Completed);
+    let reply = chat
+        .send(&RunCoordinator::default(), run_id, input(prompt), |_| {
+            Ok(Box::new(provider))
+        })
+        .unwrap();
+    assert_eq!(reply, "A short menu.");
     let records = chat.storage.0;
     let expected = [
         admitted(run_id, session_id),

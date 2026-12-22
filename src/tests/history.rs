@@ -1,7 +1,19 @@
 use crate::core::conversation::Message;
 use crate::core::history::{HistoryEntry, HistoryRecord};
+use crate::engine::conversation::TurnInput;
 use crate::engine::ports::history::{HistoryWriteError, Journal};
 use crate::engine::runs::{RunEvent, RunEventKind, RunId, RunOutcome, SessionId};
+
+pub(crate) fn input(prompt: &str) -> TurnInput {
+    TurnInput {
+        model: "test".into(),
+        prompt: prompt.into(),
+        share_history: true,
+        context: vec![],
+        tools: None,
+        take_amendment: None,
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Records(pub(crate) Vec<HistoryEntry>);

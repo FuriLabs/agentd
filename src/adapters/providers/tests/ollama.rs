@@ -19,8 +19,8 @@ fn an_ollama_reply_crosses_http_and_is_saved_in_history() {
     );
 
     let prompt = "Build a café menu.";
-    let mut provider = OllamaProvider::try_new("test-model", port).unwrap();
-    super::assert_recorded_reply(&mut provider, prompt);
+    let provider = OllamaProvider::try_new("test-model", port).unwrap();
+    super::assert_recorded_reply(provider, prompt);
     assert_eq!(
         server.join().unwrap(),
         json!({
