@@ -164,11 +164,6 @@ impl<S: Journal> Conversation<S> {
                 .recent_count(KEEP_BYTES)
                 .min(MAX_REPLAY_PAIRS / 2),
         };
-        self.append_record(checkpoint, None)
-            .map_err(|error| ConversationError::History {
-                stage: HistoryStage::Summary,
-                error,
-            })?;
-        Ok(())
+        self.record(HistoryStage::Summary, checkpoint, None)
     }
 }

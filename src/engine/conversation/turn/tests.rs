@@ -15,7 +15,7 @@ impl<S: Journal> Turn<'_, S> {
             .history
             .recent_messages(crate::configs::context::MAX_BYTES);
         runs.run_scoped(self.conversation.id, self.run_id, |cancel| {
-            self.run(prompt.into(), prior, None, cancel)
+            self.run_with_history(prompt.into(), prior, None, cancel)
         })
     }
 }

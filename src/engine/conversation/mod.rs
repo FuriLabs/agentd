@@ -17,7 +17,6 @@ pub(crate) use turn::Turn;
 use std::collections::BTreeMap;
 
 use crate::core::context::ContextField;
-use crate::core::conversation::ToolCallId;
 use crate::core::runs::{RunId, RunOutcome, SessionId};
 use crate::engine::ports::history::Journal;
 use crate::engine::ports::provider::{ConnectionError, Provider};
@@ -122,16 +121,9 @@ impl<S: Journal> Conversation<S> {
             if cancel.is_requested() {
                 return Ok(RunOutcome::Cancelled);
             }
-            let mut prior = self.history.recent_messages(context.remaining_bytes());
-            prior.extend(context.reference.take());
-            // The next admission sequence is unique across reopenings.
-            let call_id = ToolCallId::new(self.history.sequence.saturating_add(1));
-            let mut turn = Turn::new(self, run, provider.as_mut());
-            turn.take_amendment = input.take_amendment;
-            if let Some(executor) = input.tools.as_deref_mut() {
-                turn = turn.with_tool(call_id, executor);
-            }
-            turn.run(input.prompt, prior, Some(&mut context), cancel)
+            Turn::new(self, run, provider.as_mut())
+                .with_options(input.tools.as_deref_mut(), input.take_amendment)
+                .run(input.prompt, &mut context, cancel)
         })?;
         self.completed_reply(outcome)
     }

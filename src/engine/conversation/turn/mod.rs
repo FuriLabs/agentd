@@ -15,7 +15,7 @@ pub(crate) struct Turn<'a, S> {
     run_id: RunId,
     provider: &'a mut dyn Provider,
     tool: Option<(ToolCallId, &'a mut dyn ToolExecutor)>,
-    pub(super) take_amendment: Option<TakeAmendment>,
+    take_amendment: Option<TakeAmendment>,
 }
 
 impl<'a, S: Journal> Turn<'a, S> {
@@ -33,13 +33,40 @@ impl<'a, S: Journal> Turn<'a, S> {
         }
     }
 
-    /// Allows one request with a fresh ID. The executor must check authorization.
     pub(crate) fn with_tool(mut self, id: ToolCallId, executor: &'a mut dyn ToolExecutor) -> Self {
         self.tool = Some((id, executor));
         self
     }
 
+    pub(super) fn with_options(
+        mut self,
+        tools: Option<&'a mut (dyn ToolExecutor + Send + 'static)>,
+        take_amendment: Option<TakeAmendment>,
+    ) -> Self {
+        self.take_amendment = take_amendment;
+        if let Some(executor) = tools {
+            // The next admission sequence is unique across reopenings.
+            let sequence = self.conversation.history.sequence.saturating_add(1);
+            self = self.with_tool(ToolCallId::new(sequence), executor);
+        }
+        self
+    }
+
     pub(super) fn run(
+        self,
+        prompt: String,
+        context: &mut PreparedContext,
+        cancel: &RunCancellation<'_>,
+    ) -> Result<RunOutcome, ConversationError> {
+        let mut prior = self
+            .conversation
+            .history
+            .recent_messages(context.remaining_bytes());
+        prior.extend(context.reference.take());
+        self.run_with_history(prompt, prior, Some(context), cancel)
+    }
+
+    fn run_with_history(
         mut self,
         prompt: String,
         mut messages: Vec<Message>,
@@ -47,9 +74,7 @@ impl<'a, S: Journal> Turn<'a, S> {
         cancel: &RunCancellation<'_>,
     ) -> Result<RunOutcome, ConversationError> {
         self.record_event(HistoryStage::Admission, RunEventKind::Admitted)?;
-        let prompt = Message::User(vec![UserPart::Text(prompt)]);
-        self.record_message(HistoryStage::Prompt, prompt.clone(), context)?;
-        messages.push(prompt);
+        self.append_prompt(&mut messages, prompt, context)?;
         let outcome = match self.exchange(messages, cancel) {
             Ok(outcome) => outcome,
             Err(ConversationError::Provider(provider_error)) => {
@@ -85,9 +110,7 @@ impl<'a, S: Journal> Turn<'a, S> {
         stage: HistoryStage,
         kind: RunEventKind,
     ) -> Result<(), ConversationError> {
-        self.conversation
-            .append_record(self.event(kind), None)
-            .map_err(|error| ConversationError::History { stage, error })
+        self.conversation.record(stage, self.event(kind), None)
     }
 
     fn record_message(
@@ -101,9 +124,39 @@ impl<'a, S: Journal> Turn<'a, S> {
             run_id: self.run_id,
             message,
         };
-        self.conversation
-            .append_record(entry, context)
-            .map_err(|error| ConversationError::History { stage, error })
+        self.conversation.record(stage, entry, context)
+    }
+
+    fn append_prompt(
+        &mut self,
+        messages: &mut Vec<Message>,
+        text: String,
+        context: Option<&mut PreparedContext>,
+    ) -> Result<(), ConversationError> {
+        let prompt = Message::User(vec![UserPart::Text(text)]);
+        self.record_message(HistoryStage::Prompt, prompt.clone(), context)?;
+        messages.push(prompt);
+        Ok(())
+    }
+
+    fn execute_tool(
+        &mut self,
+        parts: &[AssistantPart],
+        request: &ToolRequest,
+        executor: &mut dyn ToolExecutor,
+        cancel: &RunCancellation<'_>,
+    ) -> Result<Option<Message>, ConversationError> {
+        self.record_message(
+            HistoryStage::ToolRequest,
+            Message::Assistant(parts.to_vec()),
+            None,
+        )?;
+        if cancel.is_requested() {
+            return Ok(None);
+        }
+        let result = Message::ToolResult(ToolResult::new(request.id(), executor.execute(request)));
+        self.record_message(HistoryStage::ToolResult, result.clone(), None)?;
+        Ok(Some(result))
     }
 
     fn exchange(
@@ -131,21 +184,11 @@ impl<'a, S: Journal> Turn<'a, S> {
         let executor = self.tool.take();
         if let Some(text) = amendment {
             // Supersede the draft or proposed tool call before executing it.
-            let steering = Message::User(vec![UserPart::Text(text)]);
-            self.record_message(HistoryStage::Prompt, steering.clone(), None)?;
-            messages.push(steering);
+            self.append_prompt(&mut messages, text, None)?;
         } else if let (Some((_, executor)), Some(request)) = (executor, request) {
-            self.record_message(
-                HistoryStage::ToolRequest,
-                Message::Assistant(parts.clone()),
-                None,
-            )?;
-            if cancel.is_requested() {
+            let Some(result) = self.execute_tool(&parts, request, executor, cancel)? else {
                 return Ok(RunOutcome::Cancelled);
-            }
-            let result =
-                Message::ToolResult(ToolResult::new(request.id(), executor.execute(request)));
-            self.record_message(HistoryStage::ToolResult, result.clone(), None)?;
+            };
             messages.extend([Message::Assistant(parts), result]);
         } else {
             return self.record_reply(parts);

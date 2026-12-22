@@ -1,10 +1,20 @@
-use super::{Conversation, PreparedContext};
+use super::{Conversation, ConversationError, HistoryStage, PreparedContext};
 use crate::core::history::{HistoryEntry, HistoryRecord};
 use crate::engine::ports::history::{HistoryWriteError, Journal};
 use std::num::NonZeroU64;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 impl<S: Journal> Conversation<S> {
+    pub(super) fn record(
+        &mut self,
+        stage: HistoryStage,
+        entry: HistoryEntry,
+        context: Option<&mut PreparedContext>,
+    ) -> Result<(), ConversationError> {
+        self.append_record(entry, context)
+            .map_err(|error| ConversationError::History { stage, error })
+    }
+
     pub(super) fn append_record(
         &mut self,
         entry: HistoryEntry,
