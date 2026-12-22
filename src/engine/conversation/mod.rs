@@ -6,25 +6,26 @@ mod errors;
 mod history;
 #[cfg(test)]
 mod tests;
+mod turn;
 mod writer;
 
 use context::PreparedContext;
-pub use errors::ConversationError;
+pub use errors::{ConversationError, HistoryStage};
 pub use history::ConversationHistory;
-use writer::TurnWriter;
+pub(crate) use turn::Turn;
 
 use std::collections::BTreeMap;
 
 use crate::core::context::ContextField;
 use crate::core::conversation::ToolCallId;
 use crate::core::runs::{RunId, RunOutcome, SessionId};
-use crate::engine::agent::turn::{RecordedTurnError, TakeAmendment, Turn, TurnRequest};
 use crate::engine::ports::history::Journal;
 use crate::engine::ports::provider::{ConnectionError, Provider};
 use crate::engine::ports::tools::ToolExecutor;
-use crate::engine::runs::{RunCancellation, RunCoordinator};
+use crate::engine::runs::RunCoordinator;
 
 type Fields = BTreeMap<String, String>;
+pub(crate) type TakeAmendment = Box<dyn FnOnce() -> Option<String> + Send>;
 
 pub struct Conversation<S> {
     pub storage: S,
@@ -103,14 +104,13 @@ impl<S: Journal> Conversation<S> {
         runs: &RunCoordinator,
         run: RunId,
         mut input: TurnInput,
-        connect: impl Fn(&str) -> Result<Box<dyn Provider>, ConnectionError>,
+        connect: impl FnOnce(&str) -> Result<Box<dyn Provider>, ConnectionError>,
     ) -> Result<String, ConversationError> {
         if self.requires_reopen {
             return Err(ConversationError::Closed);
         }
         let mut context = self.prepare(&input)?;
-        let request = TurnRequest::new(self.id, run, &input.prompt);
-        let outcome = request.coordinate(runs, |cancel| {
+        let outcome = runs.run_scoped(self.id, run, |cancel| {
             let provider = connect(&input.model);
             if cancel.is_requested() {
                 return Ok(RunOutcome::Cancelled);
@@ -122,43 +122,18 @@ impl<S: Journal> Conversation<S> {
             if cancel.is_requested() {
                 return Ok(RunOutcome::Cancelled);
             }
-            self.record_turn(
-                request,
-                provider.as_mut(),
-                input.tools.as_deref_mut(),
-                input.take_amendment.take(),
-                &mut context,
-                cancel,
-            )
+            let mut prior = self.history.recent_messages(context.remaining_bytes());
+            prior.extend(context.reference.take());
+            // The next admission sequence is unique across reopenings.
+            let call_id = ToolCallId::new(self.history.sequence.saturating_add(1));
+            let mut turn = Turn::new(self, run, provider.as_mut());
+            turn.take_amendment = input.take_amendment;
+            if let Some(executor) = input.tools.as_deref_mut() {
+                turn = turn.with_tool(call_id, executor);
+            }
+            turn.run(input.prompt, prior, Some(&mut context), cancel)
         })?;
         self.completed_reply(outcome)
-    }
-
-    fn record_turn(
-        &mut self,
-        request: TurnRequest<'_>,
-        provider: &mut dyn Provider,
-        tools: Option<&mut (dyn ToolExecutor + Send + 'static)>,
-        take_amendment: Option<TakeAmendment>,
-        context: &mut PreparedContext,
-        cancel: &RunCancellation<'_>,
-    ) -> Result<RunOutcome, RecordedTurnError> {
-        let mut prior = self.history.recent_messages(context.remaining_bytes());
-        prior.extend(context.reference.take());
-        let mut turn = Turn::new(provider);
-        turn.take_amendment = take_amendment;
-        if let Some(executor) = tools {
-            // The next admission sequence is unique across reopenings.
-            let sequence = self.history.sequence.saturating_add(1);
-            turn = turn.with_tool(ToolCallId::new(sequence), executor);
-        }
-        let mut writer = TurnWriter {
-            conversation: self,
-            prompt_context: Some(context),
-        };
-        request
-            .with_prior_messages(&prior)
-            .record(turn, &mut writer, cancel)
     }
 
     fn completed_reply(&self, outcome: RunOutcome) -> Result<String, ConversationError> {

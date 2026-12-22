@@ -1,6 +1,6 @@
 //! Checkpoints describe completed text exchanges only. Application fields and the
 //! pending prompt are added separately, after compaction.
-use super::{Conversation, ConversationError, ConversationHistory, TurnWriter};
+use super::{Conversation, ConversationError, ConversationHistory, HistoryStage};
 use crate::configs::context::{
     COMPACT_AT, INSTRUCTIONS, KEEP_BYTES, MAX_BYTES, MAX_REPLAY_PAIRS, SUMMARY_BYTES,
     SUMMARY_PREFIX,
@@ -8,8 +8,7 @@ use crate::configs::context::{
 use crate::core::conversation::{AssistantPart, Message, UserPart};
 use crate::core::history::HistoryEntry;
 use crate::core::runs::{RunId, RunOutcome};
-use crate::engine::agent::turn::{HistoryStage, RecordedTurnError, TurnRequest};
-use crate::engine::ports::history::{HistoryWriter, Journal};
+use crate::engine::ports::history::Journal;
 use crate::engine::ports::provider::{ConnectionError, Provider, ProviderError, ProviderReplyPart};
 use crate::engine::runs::{RunCancellation, RunCoordinator};
 
@@ -107,7 +106,7 @@ impl<S: Journal> Conversation<S> {
         run: RunId,
         model: &str,
         share_history: bool,
-        connect: impl Fn(&str) -> Result<Box<dyn Provider>, ConnectionError>,
+        connect: impl FnOnce(&str) -> Result<Box<dyn Provider>, ConnectionError>,
     ) -> Result<(), ConversationError> {
         if self.requires_reopen {
             return Err(ConversationError::Closed);
@@ -119,8 +118,7 @@ impl<S: Journal> Conversation<S> {
         if !self.history.has_new_exchanges() {
             return Ok(());
         }
-        let request = TurnRequest::new(self.id, run, INSTRUCTIONS);
-        let outcome = request.coordinate(runs, |cancel| {
+        let outcome = runs.run_scoped(self.id, run, |cancel| -> Result<_, ConversationError> {
             let provider = connect(model);
             if cancel.is_requested() {
                 return Ok(RunOutcome::Cancelled);
@@ -143,21 +141,19 @@ impl<S: Journal> Conversation<S> {
         run: RunId,
         provider: &mut dyn Provider,
         cancel: &RunCancellation<'_>,
-    ) -> Result<(), RecordedTurnError> {
+    ) -> Result<(), ConversationError> {
         if cancel.is_requested() {
             return Ok(());
         }
-        let reply = provider
-            .complete(&self.history.summary_request())
-            .map_err(RecordedTurnError::Provider)?;
+        let reply = provider.complete(&self.history.summary_request())?;
         if cancel.is_requested() {
             return Ok(());
         }
         let [ProviderReplyPart::Text(text)] = reply.as_slice() else {
-            return Err(RecordedTurnError::Provider(ProviderError::InvalidReply));
+            return Err(ProviderError::InvalidReply.into());
         };
         if !ConversationHistory::is_valid_summary(text) {
-            return Err(RecordedTurnError::Provider(ProviderError::InvalidReply));
+            return Err(ProviderError::InvalidReply.into());
         }
         let checkpoint = HistoryEntry::Summary {
             session_id: self.id,
@@ -168,15 +164,11 @@ impl<S: Journal> Conversation<S> {
                 .recent_count(KEEP_BYTES)
                 .min(MAX_REPLAY_PAIRS / 2),
         };
-        TurnWriter {
-            conversation: self,
-            prompt_context: None,
-        }
-        .append(checkpoint)
-        .map_err(|error| RecordedTurnError::History {
-            stage: HistoryStage::Summary,
-            error,
-        })?;
+        self.append_record(checkpoint, None)
+            .map_err(|error| ConversationError::History {
+                stage: HistoryStage::Summary,
+                error,
+            })?;
         Ok(())
     }
 }

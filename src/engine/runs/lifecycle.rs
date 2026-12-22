@@ -7,8 +7,8 @@ use std::{
 };
 
 use super::{
-    ActiveRun, AdmissionUnavailable, DEFAULT_MAX_ACTIVE_RUNS, RunAdmission, RunError, RunEvent,
-    RunEventKind, RunId, RunOutcome, RunStatus, SessionId,
+    ActiveRun, AdmissionError, AdmissionUnavailable, DEFAULT_MAX_ACTIVE_RUNS, RunAdmission,
+    RunError, RunEvent, RunEventKind, RunId, RunOutcome, RunStatus, SessionId,
 };
 
 /// The result of running a worker or retrying its cleanup.
@@ -164,6 +164,23 @@ impl RunCoordinator {
         }
     }
 
+    /// Hold a reservation through the final write when no fallible cleanup is needed.
+    pub(crate) fn run_scoped<E>(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        work: impl FnOnce(&RunCancellation<'_>) -> Result<RunOutcome, E>,
+    ) -> Result<RunOutcome, E>
+    where
+        E: From<AdmissionError> + From<AdmissionUnavailable>,
+    {
+        let progress = self.start::<E>(session_id, run_id)?;
+        let result = work(&RunCancellation(&progress));
+        self.begin_cleanup(&progress);
+        self.finish(progress.run, &result)?;
+        result
+    }
+
     /// Admits a run and executes work and cleanup on the calling thread.
     pub fn run<'a, W: RunWorker>(
         &'a self,
@@ -171,13 +188,7 @@ impl RunCoordinator {
         run_id: RunId,
         worker: &'a mut W,
     ) -> RunResult<'a, W> {
-        let progress = self
-            .lock_admission()
-            .map_err(|_| RunError::AdmissionUnavailable)?
-            .admit(session_id, run_id)
-            .map_err(RunError::Admission)?;
-
-        self.emit(progress.run, RunEventKind::Admitted);
+        let progress = self.start::<RunError<_, _>>(session_id, run_id)?;
         let work = worker.run(&RunCancellation(&progress));
         CleanupRecovery {
             coordinator: self,
@@ -188,15 +199,38 @@ impl RunCoordinator {
         .retry()
     }
 
+    fn start<E>(&self, session_id: SessionId, run_id: RunId) -> Result<Arc<RunProgress>, E>
+    where
+        E: From<AdmissionError> + From<AdmissionUnavailable>,
+    {
+        let progress = self.lock_admission()?.admit(session_id, run_id)?;
+        self.emit(progress.run, RunEventKind::Admitted);
+        Ok(progress)
+    }
+
+    fn begin_cleanup(&self, progress: &RunProgress) {
+        progress.set_status(RunStatus::CleaningUp);
+        self.emit(progress.run, RunEventKind::CleanupStarted);
+    }
+
     fn emit(&self, run: ActiveRun, kind: RunEventKind) {
         if let Some(sink) = &self.event_sink {
             sink(RunEvent::new(run.run_id(), run.session_id(), kind));
         }
     }
 
-    fn release(&self, run_id: RunId) -> Result<(), AdmissionUnavailable> {
-        let released = self.lock_admission()?.release(run_id);
+    fn finish<E>(
+        &self,
+        run: ActiveRun,
+        result: &Result<RunOutcome, E>,
+    ) -> Result<(), AdmissionUnavailable> {
+        let released = self.lock_admission()?.release(run.run_id());
         debug_assert!(released, "the coordinator still owns the admitted run");
+        let event = match result {
+            Ok(outcome) => RunEventKind::Finished(*outcome),
+            Err(_) => RunEventKind::Failed,
+        };
+        self.emit(run, event);
         Ok(())
     }
 
@@ -229,8 +263,7 @@ impl<'a, W: RunWorker> CleanupRecovery<'a, W> {
     /// Retries cleanup without replaying work and releases the reservation on success.
     pub fn retry(self) -> RunResult<'a, W> {
         let run = self.progress.run;
-        self.progress.set_status(RunStatus::CleaningUp);
-        self.coordinator.emit(run, RunEventKind::CleanupStarted);
+        self.coordinator.begin_cleanup(&self.progress);
         if let Err(error) = self.worker.cleanup() {
             self.progress.set_status(RunStatus::AwaitingCleanupRetry);
             self.coordinator.emit(run, RunEventKind::CleanupFailed);
@@ -240,14 +273,7 @@ impl<'a, W: RunWorker> CleanupRecovery<'a, W> {
             });
         }
 
-        self.coordinator
-            .release(run.run_id())
-            .map_err(|_| RunError::AdmissionUnavailable)?;
-        let terminal_event = match &self.work {
-            Ok(outcome) => RunEventKind::Finished(*outcome),
-            Err(_) => RunEventKind::Failed,
-        };
-        self.coordinator.emit(run, terminal_event);
+        self.coordinator.finish(run, &self.work)?;
         self.work.map_err(RunError::Worker)
     }
 }

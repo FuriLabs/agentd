@@ -1,14 +1,18 @@
 use crate::core::conversation::Message;
-use crate::core::history::HistoryEntry;
-use crate::engine::ports::history::{HistoryWriteError, HistoryWriter};
+use crate::core::history::{HistoryEntry, HistoryRecord};
+use crate::engine::ports::history::{HistoryWriteError, Journal};
 use crate::engine::runs::{RunEvent, RunEventKind, RunId, RunOutcome, SessionId};
 
 #[derive(Default)]
 pub(crate) struct Records(pub(crate) Vec<HistoryEntry>);
 
-impl HistoryWriter for Records {
-    fn append(&mut self, entry: HistoryEntry) -> Result<(), HistoryWriteError> {
-        self.0.push(entry);
+impl Journal for Records {
+    fn persistent(&self) -> bool {
+        false
+    }
+
+    fn append(&mut self, record: &HistoryRecord) -> Result<(), HistoryWriteError> {
+        self.0.push(record.entry().clone());
         Ok(())
     }
 }

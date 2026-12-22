@@ -1,9 +1,9 @@
 //! Recording and cancellation barriers independent of transcript storage.
 
 use crate::core::conversation::{AssistantPart, Message, ToolCallId, ToolOutcome, ToolRequest};
-use crate::core::history::HistoryEntry;
-use crate::engine::agent::turn::{HistoryStage, RecordedTurnError, TurnRequest};
-use crate::engine::ports::history::{HistoryWriteError, HistoryWriter};
+use crate::core::history::{HistoryEntry, HistoryRecord};
+use crate::engine::conversation::{Conversation, ConversationError, HistoryStage, Turn};
+use crate::engine::ports::history::{HistoryWriteError, Journal};
 use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart};
 use crate::engine::ports::tools::ToolExecutor;
 use crate::engine::runs::{RunCoordinator, RunEvent, RunEventKind, RunId, RunOutcome, SessionId};
@@ -59,13 +59,17 @@ struct RecordingHistory<BeforeWrite> {
     saved: Vec<HistoryEntry>,
 }
 
-impl<BeforeWrite> HistoryWriter for RecordingHistory<BeforeWrite>
+impl<BeforeWrite> Journal for RecordingHistory<BeforeWrite>
 where
-    BeforeWrite: FnMut(&HistoryEntry) -> Result<(), HistoryWriteError>,
+    BeforeWrite: FnMut(&HistoryEntry) -> Result<(), HistoryWriteError> + Send,
 {
-    fn append(&mut self, entry: HistoryEntry) -> Result<(), HistoryWriteError> {
-        (self.before_write)(&entry)?;
-        self.saved.push(entry);
+    fn persistent(&self) -> bool {
+        false
+    }
+
+    fn append(&mut self, record: &HistoryRecord) -> Result<(), HistoryWriteError> {
+        (self.before_write)(record.entry())?;
+        self.saved.push(record.entry().clone());
         Ok(())
     }
 }
@@ -98,7 +102,7 @@ fn a_failed_prompt_write_stops_before_the_provider_and_releases_the_session() {
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
     let mut provider = FakeProvider::default();
-    let mut history = RecordingHistory {
+    let history = RecordingHistory {
         before_write: |entry: &HistoryEntry| {
             if is_prompt(entry) {
                 return Err(HistoryWriteError::Unavailable);
@@ -107,31 +111,26 @@ fn a_failed_prompt_write_stops_before_the_provider_and_releases_the_session() {
         },
         saved: Vec::new(),
     };
-    let result = TurnRequest::new(session_id, run_id, "Hello").run(
-        &coordinator,
-        &mut provider,
-        &mut history,
-    );
+    let mut chat = Conversation::new(session_id, history, Default::default());
+    let result = Turn::new(&mut chat, run_id, &mut provider).run_test_turn(&coordinator, "Hello");
 
     assert!(matches!(
         result,
-        Err(RecordedTurnError::History {
+        Err(ConversationError::History {
             stage: HistoryStage::Prompt,
             error: HistoryWriteError::Unavailable,
             ..
         })
     ));
     assert_eq!(provider.calls, 0);
-    assert_eq!(history.saved, [admitted(run_id, session_id)]);
-
-    let retry = TurnRequest::new(session_id, RunId::new(10), "New turn").run(
-        &coordinator,
-        &mut provider,
-        &mut history,
-    );
+    assert_eq!(chat.storage.saved, [admitted(run_id, session_id)]);
+    assert!(chat.requires_reopen);
+    let mut reopened = Conversation::new(session_id, chat.storage, Default::default());
+    let retry = Turn::new(&mut reopened, RunId::new(10), &mut provider)
+        .run_test_turn(&coordinator, "New turn");
     assert!(matches!(
         retry,
-        Err(RecordedTurnError::History {
+        Err(ConversationError::History {
             stage: HistoryStage::Prompt,
             ..
         })
@@ -144,7 +143,7 @@ fn cancellation_before_the_provider_is_saved_and_skips_the_request() {
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
     let mut provider = FakeProvider::default();
-    let mut history = RecordingHistory {
+    let history = RecordingHistory {
         before_write: |entry: &HistoryEntry| {
             if is_prompt(entry) {
                 assert!(coordinator.request_cancel(run_id).unwrap());
@@ -154,16 +153,13 @@ fn cancellation_before_the_provider_is_saved_and_skips_the_request() {
         saved: Vec::new(),
     };
 
-    let outcome = TurnRequest::new(session_id, run_id, "Hello").run(
-        &coordinator,
-        &mut provider,
-        &mut history,
-    );
+    let mut chat = Conversation::new(session_id, history, Default::default());
+    let outcome = Turn::new(&mut chat, run_id, &mut provider).run_test_turn(&coordinator, "Hello");
 
     assert_eq!(outcome.unwrap(), RunOutcome::Cancelled);
     assert_eq!(provider.calls, 0);
     assert_eq!(
-        history.saved[2..],
+        chat.storage.saved[2..],
         [
             cancellation_requested(run_id, session_id),
             finished(run_id, session_id, RunOutcome::Cancelled),
@@ -179,7 +175,7 @@ fn a_failed_final_write_never_announces_completion() {
     });
     let session = SessionId::new(8);
     let run = RunId::new(9);
-    let mut history = RecordingHistory {
+    let history = RecordingHistory {
         before_write: |entry: &HistoryEntry| {
             if entry == &finished(run, session, RunOutcome::Completed) {
                 assert!(coordinator.status(run).unwrap().is_some());
@@ -189,15 +185,13 @@ fn a_failed_final_write_never_announces_completion() {
         },
         saved: Vec::new(),
     };
-    let result = TurnRequest::new(session, run, "Hello").run(
-        &coordinator,
-        &mut FakeProvider::default(),
-        &mut history,
-    );
+    let mut chat = Conversation::new(session, history, Default::default());
+    let result = Turn::new(&mut chat, run, &mut FakeProvider::default())
+        .run_test_turn(&coordinator, "Hello");
 
     assert!(matches!(
         result,
-        Err(RecordedTurnError::History {
+        Err(ConversationError::History {
             stage: HistoryStage::FinalOutcome,
             error: HistoryWriteError::DurabilityUnknown,
         })
@@ -221,7 +215,7 @@ fn a_failed_final_write_preserves_the_original_provider_error() {
         response: Err(ProviderError::Rejected),
         ..FakeProvider::default()
     };
-    let mut history = RecordingHistory {
+    let history = RecordingHistory {
         before_write: |entry: &HistoryEntry| {
             if matches!(entry, HistoryEntry::Lifecycle(event) if event.kind() == RunEventKind::Failed)
             {
@@ -232,15 +226,12 @@ fn a_failed_final_write_preserves_the_original_provider_error() {
         saved: Vec::new(),
     };
 
-    let result = TurnRequest::new(session_id, run_id, "Hello").run(
-        &coordinator,
-        &mut provider,
-        &mut history,
-    );
+    let mut chat = Conversation::new(session_id, history, Default::default());
+    let result = Turn::new(&mut chat, run_id, &mut provider).run_test_turn(&coordinator, "Hello");
 
     assert!(matches!(
         result,
-        Err(RecordedTurnError::ProviderAndHistory {
+        Err(ConversationError::ProviderAndHistory {
             provider_error: ProviderError::Rejected,
             stage: HistoryStage::FinalOutcome,
             error: HistoryWriteError::DurabilityUnknown,
@@ -254,24 +245,69 @@ fn a_text_only_turn_reports_a_provider_request_for_a_tool_as_failure() {
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
     let mut provider = FakeProvider::requesting_tool();
-    let mut history = RecordingHistory {
+    let history = RecordingHistory {
         before_write: |_: &HistoryEntry| Ok(()),
         saved: Vec::new(),
     };
 
-    let result = TurnRequest::new(session_id, run_id, "Hello").run(
-        &coordinator,
-        &mut provider,
-        &mut history,
-    );
+    let mut chat = Conversation::new(session_id, history, Default::default());
+    let result = Turn::new(&mut chat, run_id, &mut provider).run_test_turn(&coordinator, "Hello");
 
     assert!(matches!(
         result,
-        Err(RecordedTurnError::Provider(
+        Err(ConversationError::Provider(
             ProviderError::UnexpectedToolRequest
         ))
     ));
-    assert_eq!(history.saved.last(), Some(&failed(run_id, session_id)));
+    assert_eq!(chat.storage.saved.last(), Some(&failed(run_id, session_id)));
+}
+
+#[test]
+fn a_rejected_tool_write_preserves_the_storage_cause_and_blocks_execution() {
+    use std::error::Error;
+    use std::io;
+
+    let history = RecordingHistory {
+        before_write: |entry: &HistoryEntry| {
+            if matches!(
+                entry,
+                HistoryEntry::Conversation {
+                    message: Message::Assistant(_),
+                    ..
+                }
+            ) {
+                return Err(HistoryWriteError::Write(Box::new(io::Error::from(
+                    io::ErrorKind::StorageFull,
+                ))));
+            }
+            Ok(())
+        },
+        saved: Vec::new(),
+    };
+    let mut chat = Conversation::new(SessionId::new(8), history, Default::default());
+    let mut tool = CountingTool::default();
+    let error = Turn::new(
+        &mut chat,
+        RunId::new(9),
+        &mut FakeProvider::requesting_tool(),
+    )
+    .with_tool(ToolCallId::new(72), &mut tool)
+    .run_test_turn(&RunCoordinator::default(), "Count")
+    .unwrap_err();
+
+    assert_eq!(tool.calls, 0);
+    assert_eq!(
+        error.to_string(),
+        "could not confirm saving the tool request: the write may be incomplete"
+    );
+    let cause = error
+        .source()
+        .unwrap()
+        .source()
+        .unwrap()
+        .downcast_ref::<io::Error>()
+        .unwrap();
+    assert_eq!(cause.kind(), io::ErrorKind::StorageFull);
 }
 
 #[test]
@@ -310,14 +346,14 @@ fn failing_to_save_the_tool_result_prevents_the_final_provider_call() {
 
 fn assert_tool_history_failure(
     stage: HistoryStage,
-    reject_entry: impl Fn(&HistoryEntry) -> bool,
+    reject_entry: impl Fn(&HistoryEntry) -> bool + Sync,
     expected_tool_calls: usize,
 ) {
     let coordinator = RunCoordinator::default();
     let mut provider = FakeProvider::requesting_tool();
     let mut tool = CountingTool::default();
     let mut write_failed = false;
-    let mut history = RecordingHistory {
+    let history = RecordingHistory {
         before_write: |entry: &HistoryEntry| {
             assert!(
                 !write_failed,
@@ -332,16 +368,12 @@ fn assert_tool_history_failure(
         saved: Vec::new(),
     };
 
-    let request = TurnRequest::new(SessionId::new(8), RunId::new(9), "Count the items.");
-    let outcome = request.run_with_tool(
-        &coordinator,
-        &mut provider,
-        &mut history,
-        &mut tool,
-        ToolCallId::new(72),
-    );
+    let mut chat = Conversation::new(SessionId::new(8), history, Default::default());
+    let outcome = Turn::new(&mut chat, RunId::new(9), &mut provider)
+        .with_tool(ToolCallId::new(72), &mut tool)
+        .run_test_turn(&coordinator, "Count the items.");
 
-    assert!(matches!(outcome, Err(RecordedTurnError::History {
+    assert!(matches!(outcome, Err(ConversationError::History {
             stage: actual,
             error: HistoryWriteError::DurabilityUnknown,
         }) if actual == stage
@@ -359,7 +391,7 @@ fn cancellation_after_the_tool_result_is_saved_skips_the_final_provider_call() {
     let run_id = RunId::new(9);
     let mut provider = FakeProvider::requesting_tool();
     let mut tool = CountingTool::default();
-    let mut history = RecordingHistory {
+    let history = RecordingHistory {
         before_write: |entry: &HistoryEntry| {
             if matches!(
                 entry,
@@ -375,18 +407,15 @@ fn cancellation_after_the_tool_result_is_saved_skips_the_final_provider_call() {
         saved: Vec::new(),
     };
 
-    let outcome = TurnRequest::new(session_id, run_id, "Count the items.").run_with_tool(
-        &coordinator,
-        &mut provider,
-        &mut history,
-        &mut tool,
-        ToolCallId::new(72),
-    );
+    let mut chat = Conversation::new(session_id, history, Default::default());
+    let outcome = Turn::new(&mut chat, run_id, &mut provider)
+        .with_tool(ToolCallId::new(72), &mut tool)
+        .run_test_turn(&coordinator, "Count the items.");
 
     assert_eq!(outcome.unwrap(), RunOutcome::Cancelled);
     assert_eq!(tool.calls, 1);
     assert_eq!(provider.calls, 1);
-    assert!(history.saved.ends_with(&[
+    assert!(chat.storage.saved.ends_with(&[
         cancellation_requested(run_id, session_id),
         finished(run_id, session_id, RunOutcome::Cancelled),
     ]));
@@ -399,25 +428,22 @@ fn a_second_tool_request_is_rejected_without_running_it() {
     let run_id = RunId::new(9);
     let mut provider = FakeProvider::requesting_tool();
     let mut tool = CountingTool::default();
-    let mut history = RecordingHistory {
+    let history = RecordingHistory {
         before_write: |_: &HistoryEntry| Ok(()),
         saved: Vec::new(),
     };
 
-    let outcome = TurnRequest::new(session_id, run_id, "Count the items.").run_with_tool(
-        &coordinator,
-        &mut provider,
-        &mut history,
-        &mut tool,
-        ToolCallId::new(72),
-    );
+    let mut chat = Conversation::new(session_id, history, Default::default());
+    let outcome = Turn::new(&mut chat, run_id, &mut provider)
+        .with_tool(ToolCallId::new(72), &mut tool)
+        .run_test_turn(&coordinator, "Count the items.");
 
     assert!(matches!(
         outcome,
-        Err(RecordedTurnError::Provider(
+        Err(ConversationError::Provider(
             ProviderError::UnexpectedToolRequest
         ))
     ));
     assert_eq!(tool.calls, 1);
-    assert_eq!(history.saved.last(), Some(&failed(run_id, session_id)));
+    assert_eq!(chat.storage.saved.last(), Some(&failed(run_id, session_id)));
 }

@@ -9,7 +9,7 @@ use crate::core::conversation::{
     AssistantPart, Message, ToolCallId, ToolOutcome, ToolRequest, ToolResult, UserPart,
 };
 use crate::core::history::HistoryEntry;
-use crate::engine::agent::turn::TurnRequest;
+use crate::engine::conversation::{Conversation, Turn};
 use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart};
 use crate::engine::ports::tools::ToolExecutor;
 use crate::engine::runs::{RunCoordinator, RunEvent, RunEventKind, RunId, RunOutcome, SessionId};
@@ -44,15 +44,12 @@ fn empty_provider_output_records_failure_instead_of_a_completed_exchange() {
             response: Ok(parts),
             ..Default::default()
         };
-        let mut history = Records::default();
-        let result = TurnRequest::new(session, run, "Hello").run(
-            &RunCoordinator::default(),
-            &mut provider,
-            &mut history,
-        );
+        let mut chat = Conversation::new(session, Records::default(), Default::default());
+        let result = Turn::new(&mut chat, run, &mut provider)
+            .run_test_turn(&RunCoordinator::default(), "Hello");
         assert!(result.is_err());
         assert_eq!(
-            history.0,
+            chat.storage.0,
             [
                 admitted(run, session),
                 conversation(
@@ -72,18 +69,17 @@ fn one_text_turn_is_saved_in_order() {
     let run_id = RunId::new(9);
     let coordinator = RunCoordinator::default();
     let mut provider = FakeProvider::default();
-    let mut history = Records::default();
+    let mut chat = Conversation::new(session_id, Records::default(), Default::default());
 
     let prompt = "Build a café menu.";
-    let outcome =
-        TurnRequest::new(session_id, run_id, prompt).run(&coordinator, &mut provider, &mut history);
+    let outcome = Turn::new(&mut chat, run_id, &mut provider).run_test_turn(&coordinator, prompt);
     assert_eq!(outcome.unwrap(), RunOutcome::Completed);
     assert_eq!(
         provider.requests,
         [vec![Message::User(vec![UserPart::Text(prompt.into())])]]
     );
     assert!(coordinator.live_runs().unwrap().is_empty());
-    let records = history.0;
+    let records = chat.storage.0;
     let expected = [
         admitted(run_id, session_id),
         conversation(
@@ -106,29 +102,17 @@ fn a_follow_up_sends_selected_messages_without_saving_them_twice() {
     let session_id = SessionId::new(8);
     let coordinator = RunCoordinator::default();
     let mut provider = FakeProvider::default();
-    let mut history = Records::default();
-    let first_turn = TurnRequest::new(session_id, RunId::new(9), "Build a café menu.").run(
-        &coordinator,
-        &mut provider,
-        &mut history,
-    );
+    let mut chat = Conversation::new(session_id, Records::default(), Default::default());
+    let first_turn = Turn::new(&mut chat, RunId::new(9), &mut provider)
+        .run_test_turn(&coordinator, "Build a café menu.");
     assert_eq!(first_turn.unwrap(), RunOutcome::Completed);
 
-    let selected_messages: Vec<_> = history
-        .0
-        .iter()
-        .filter_map(|record| match record {
-            HistoryEntry::Conversation { message, .. } => Some(message.clone()),
-            _ => None,
-        })
-        .collect();
     let mut provider = FakeProvider {
         response: Ok(vec![ProviderReplyPart::Text("Tea and coffee.".into())]),
         ..FakeProvider::default()
     };
-    let follow_up = TurnRequest::new(session_id, RunId::new(10), "What should it serve?")
-        .with_prior_messages(&selected_messages)
-        .run(&RunCoordinator::default(), &mut provider, &mut history);
+    let follow_up = Turn::new(&mut chat, RunId::new(10), &mut provider)
+        .run_test_turn(&coordinator, "What should it serve?");
     assert_eq!(follow_up.unwrap(), RunOutcome::Completed);
     let follow_up_prompt = Message::User(vec![UserPart::Text("What should it serve?".into())]);
     assert_eq!(
@@ -139,7 +123,7 @@ fn a_follow_up_sends_selected_messages_without_saving_them_twice() {
             follow_up_prompt.clone(),
         ]]
     );
-    let records = history.0;
+    let records = chat.storage.0;
     assert_eq!(records.len(), 8);
     assert_eq!(
         &records[5],
@@ -205,15 +189,11 @@ fn one_tool_call_returns_its_saved_result_in_order() {
     let mut provider =
         ToolTurnProvider::counting_turn(vec![ProviderReplyPart::Text("Two.".into())]);
     let mut tool = CountItems::default();
-    let mut history = Records::default();
+    let mut chat = Conversation::new(session_id, Records::default(), Default::default());
 
-    let outcome = TurnRequest::new(session_id, run_id, prompt).run_with_tool(
-        &coordinator,
-        &mut provider,
-        &mut history,
-        &mut tool,
-        call_id,
-    );
+    let outcome = Turn::new(&mut chat, run_id, &mut provider)
+        .with_tool(call_id, &mut tool)
+        .run_test_turn(&coordinator, prompt);
 
     assert_eq!(outcome.unwrap(), RunOutcome::Completed);
     let request = ToolRequest::new(
@@ -239,7 +219,7 @@ fn one_tool_call_returns_its_saved_result_in_order() {
             ]
         ]
     );
-    let records = history.0;
+    let records = chat.storage.0;
     let expected = [
         admitted(run_id, session_id),
         conversation(session_id, run_id, prompt_message),

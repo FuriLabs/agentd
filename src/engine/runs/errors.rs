@@ -18,7 +18,7 @@ pub enum AdmissionError {
 #[derive(Debug, thiserror::Error)]
 pub enum RunError<E, Recovery> {
     #[error("{0}")]
-    Admission(#[source] AdmissionError),
+    Admission(#[from] AdmissionError),
     /// Work failed and the reservation was released after cleanup.
     #[error("{0}")]
     Worker(#[source] E),
@@ -39,3 +39,9 @@ pub enum RunError<E, Recovery> {
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
 #[error("could not check for active runs")]
 pub struct AdmissionUnavailable;
+
+impl<E, Recovery> From<AdmissionUnavailable> for RunError<E, Recovery> {
+    fn from(_: AdmissionUnavailable) -> Self {
+        Self::AdmissionUnavailable
+    }
+}

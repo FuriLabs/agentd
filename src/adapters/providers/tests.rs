@@ -9,7 +9,7 @@ use super::{
 use crate::adapters::execution::{WorkspaceAccess, files::Workspace};
 use crate::core::conversation::{AssistantPart, Message, ToolCallId, UserPart};
 use crate::core::tools::Tool;
-use crate::engine::agent::turn::TurnRequest;
+use crate::engine::conversation::{Conversation, Turn};
 use crate::engine::ports::provider::{ConnectionError, Provider, ProviderError};
 use crate::engine::runs::{RunCoordinator, RunId, RunOutcome, SessionId};
 use crate::tests::history::{admitted, conversation, finished};
@@ -185,15 +185,10 @@ fn read_notes(
         ),
         ProviderProtocol::Ollama => Box::new(OllamaProvider::try_new("model", port).unwrap()),
     };
-    let mut history = Records::default();
-    let outcome = TurnRequest::new(SessionId::new(1), RunId::new(2), "Read notes")
-        .run_with_tool(
-            &RunCoordinator::default(),
-            &mut provider,
-            &mut history,
-            &mut workspace,
-            ToolCallId::new(3),
-        )
+    let mut chat = Conversation::new(SessionId::new(1), Records::default(), Default::default());
+    let outcome = Turn::new(&mut chat, RunId::new(2), &mut provider)
+        .with_tool(ToolCallId::new(3), &mut workspace)
+        .run_test_turn(&RunCoordinator::default(), "Read notes")
         .unwrap();
     assert_eq!(outcome, RunOutcome::Completed);
     let requests = server.join().unwrap();
@@ -214,16 +209,13 @@ fn read_notes(
 fn assert_recorded_reply(provider: &mut impl Provider, prompt: &str) {
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
-    let mut history = Records::default();
+    let mut chat = Conversation::new(session_id, Records::default(), Default::default());
 
-    let outcome = TurnRequest::new(session_id, run_id, prompt).run(
-        &RunCoordinator::default(),
-        provider,
-        &mut history,
-    );
+    let outcome =
+        Turn::new(&mut chat, run_id, provider).run_test_turn(&RunCoordinator::default(), prompt);
 
     assert_eq!(outcome.unwrap(), RunOutcome::Completed);
-    let records = history.0;
+    let records = chat.storage.0;
     let expected = [
         admitted(run_id, session_id),
         conversation(

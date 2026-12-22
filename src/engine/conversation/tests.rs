@@ -6,7 +6,6 @@ use crate::core::conversation::Message;
 use crate::core::conversation::UserPart;
 use crate::core::history::{HistoryEntry, HistoryRecord};
 use crate::core::runs::{RunEvent, RunEventKind};
-use crate::engine::agent::turn::RecordedTurnError;
 use crate::engine::ports::history::HistoryWriteError;
 use crate::engine::ports::provider::ConnectionError;
 use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart};
@@ -45,9 +44,7 @@ fn connection_failure_releases_admission_without_recording_a_turn() {
         });
         assert!(matches!(
             result,
-            Err(ConversationError::Turn(RecordedTurnError::Connection(
-                ConnectionError::NoSelection
-            )))
+            Err(ConversationError::Connection(ConnectionError::NoSelection))
         ));
         assert_eq!(session.history.sequence, 0);
     }
@@ -58,19 +55,15 @@ fn a_busy_session_is_rejected_before_credential_lookup() {
     let runs = RunCoordinator::default();
     let id = SessionId::new(8);
     let mut session = Conversation::new(id, Ephemeral, ConversationHistory::default());
-    TurnRequest::new(id, RunId::new(1), "first")
-        .coordinate(&runs, |_| {
-            let result = session.send(&runs, RunId::new(2), input("second"), |_| {
-                panic!("rejected request looked up credentials")
-            });
-            assert!(matches!(
-                result,
-                Err(ConversationError::Turn(RecordedTurnError::Admission(_)))
-            ));
-            assert_eq!(session.history.sequence, 0);
-            Ok(RunOutcome::Completed)
-        })
-        .unwrap();
+    runs.run_scoped(id, RunId::new(1), |_| {
+        let result = session.send(&runs, RunId::new(2), input("second"), |_| {
+            panic!("rejected request looked up credentials")
+        });
+        assert!(matches!(result, Err(ConversationError::Admission(_))));
+        assert_eq!(session.history.sequence, 0);
+        Ok::<_, ConversationError>(RunOutcome::Completed)
+    })
+    .unwrap();
 }
 
 fn apply_record(history: &mut ConversationHistory, entry: HistoryEntry) {
@@ -257,7 +250,13 @@ fn unacknowledged_checkpoint_blocks_followup_without_replacing_history() {
     let mut conversation = Conversation::new(SessionId::new(8), FailingJournal, history);
     let runs = RunCoordinator::default();
     let result = conversation.compact(&runs, RunId::new(2), "test", true, |_| Ok(Box::new(Model)));
-    assert!(matches!(result, Err(ConversationError::Turn(_))));
+    assert!(matches!(
+        result,
+        Err(ConversationError::History {
+            stage: HistoryStage::Summary,
+            error: HistoryWriteError::DurabilityUnknown
+        })
+    ));
     assert!(conversation.history.summary.is_none());
     assert_eq!(
         conversation.history.latest_exchange(),
@@ -308,7 +307,10 @@ fn failed_compaction_leaves_completed_history_available_for_retry() {
         true,
         |_| Err(crate::engine::ports::provider::ConnectionError::NoSelection),
     );
-    assert!(matches!(result, Err(ConversationError::Turn(_))));
+    assert!(matches!(
+        result,
+        Err(ConversationError::Connection(ConnectionError::NoSelection))
+    ));
     assert_eq!(
         conversation.history.latest_exchange(),
         Some(("Question", "Answer"))
