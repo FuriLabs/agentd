@@ -3,6 +3,23 @@ use crate::adapters::storage::{StorageError, TranscriptError};
 use crate::engine::ports::history::HistoryWriteError;
 
 #[test]
+fn provider_errors_keep_the_http_cause_and_hide_status_details() {
+    let error = ProviderError::from(HttpError::Read(io::Error::other("private message")));
+    assert!(error.source().unwrap().is::<HttpError>());
+    assert_eq!(error.to_string(), ProviderError::Unavailable.to_string());
+    for status in [400, 499] {
+        assert_eq!(
+            ProviderError::HttpStatus(status).to_string(),
+            ProviderError::Rejected.to_string()
+        );
+    }
+    assert_eq!(
+        ProviderError::HttpStatus(500).to_string(),
+        error.to_string()
+    );
+}
+
+#[test]
 fn provider_connection_errors_keep_the_cause_but_hide_the_endpoint() {
     use crate::adapters::providers::openai_compatible::OpenAiCompatibleProvider;
     use crate::engine::ports::provider::Provider;

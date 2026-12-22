@@ -6,72 +6,30 @@ use crate::engine::runs::{AdmissionError, AdmissionUnavailable};
 use std::fmt;
 
 /// A text turn that could not complete or save its required history.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum RecordedTurnError {
-    /// The run was rejected before starting.
-    Admission(AdmissionError),
-    /// The run coordinator could not access its admission state.
+    #[error("{0}")]
+    Admission(#[source] AdmissionError),
+    #[error("{}", AdmissionUnavailable)]
     AdmissionUnavailable,
     /// The provider could not be configured for this run.
-    Connection(ConnectionError),
-    /// The provider failed to produce a reply.
-    Provider(ProviderError),
-    /// A required record was not acknowledged.
+    #[error("{0}")]
+    Connection(#[from] ConnectionError),
+    #[error("{0}")]
+    Provider(#[source] ProviderError),
+    #[error("could not confirm saving {stage}: {error}")]
     History {
-        /// Identifies the required record.
         stage: HistoryStage,
-        /// Explains why the write was not acknowledged.
+        #[source]
         error: HistoryWriteError,
     },
-    /// The provider failed and saving its outcome also failed.
+    #[error("{provider_error}; could not confirm saving {stage}: {error}")]
     ProviderAndHistory {
-        /// The original provider failure.
         provider_error: ProviderError,
-        /// Identifies the required record.
         stage: HistoryStage,
-        /// Explains why the write was not acknowledged.
+        #[source]
         error: HistoryWriteError,
     },
-}
-
-impl fmt::Display for RecordedTurnError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Admission(error) => error.fmt(f),
-            Self::AdmissionUnavailable => AdmissionUnavailable.fmt(f),
-            Self::Connection(error) => error.fmt(f),
-            Self::Provider(error) => error.fmt(f),
-            Self::History { stage, error } => {
-                write!(f, "could not confirm saving {stage}: {error}")
-            }
-            Self::ProviderAndHistory {
-                provider_error,
-                stage,
-                error,
-            } => write!(
-                f,
-                "{provider_error}; could not confirm saving {stage}: {error}"
-            ),
-        }
-    }
-}
-
-impl From<ConnectionError> for RecordedTurnError {
-    fn from(error: ConnectionError) -> Self {
-        Self::Connection(error)
-    }
-}
-
-impl std::error::Error for RecordedTurnError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Admission(error) => Some(error),
-            Self::AdmissionUnavailable => None,
-            Self::Connection(error) => Some(error),
-            Self::Provider(error) => Some(error),
-            Self::History { error, .. } | Self::ProviderAndHistory { error, .. } => Some(error),
-        }
-    }
 }
 
 /// The history entry the workflow was trying to save.
@@ -109,35 +67,11 @@ impl fmt::Display for HistoryStage {
     }
 }
 
-/// A provider failure or a rejected message from the caller's recorder.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum TurnError<E> {
     /// The provider failed or requested an unavailable tool.
-    Provider(ProviderError),
-    /// The caller could not acknowledge a message.
-    Record(E),
-}
-
-impl<E> From<ProviderError> for TurnError<E> {
-    fn from(error: ProviderError) -> Self {
-        Self::Provider(error)
-    }
-}
-
-impl<E: fmt::Display> fmt::Display for TurnError<E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Provider(error) => error.fmt(f),
-            Self::Record(error) => write!(f, "could not record message: {error}"),
-        }
-    }
-}
-
-impl<E: std::error::Error + 'static> std::error::Error for TurnError<E> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Provider(error) => Some(error),
-            Self::Record(error) => Some(error),
-        }
-    }
+    #[error("{0}")]
+    Provider(#[from] ProviderError),
+    #[error("could not record message: {0}")]
+    Record(#[source] E),
 }

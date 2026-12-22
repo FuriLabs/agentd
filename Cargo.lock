@@ -27,6 +27,7 @@ dependencies = [
  "secret-service",
  "serde",
  "serde_json",
+ "thiserror",
  "tokio",
  "zbus",
  "zeroize",

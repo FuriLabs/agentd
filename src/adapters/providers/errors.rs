@@ -3,10 +3,11 @@ use std::{error::Error, fmt, io};
 
 use crate::engine::ports::provider::ProviderError;
 
+#[derive(thiserror::Error)]
 pub(crate) enum HttpError {
-    Request(reqwest::Error),
-    Read(io::Error),
-    Json(serde_json::Error),
+    Request(#[source] reqwest::Error),
+    Read(#[source] io::Error),
+    Json(#[source] serde_json::Error),
 }
 
 impl From<reqwest::Error> for ProviderError {
@@ -55,15 +56,5 @@ impl fmt::Display for HttpError {
 impl fmt::Debug for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
-    }
-}
-
-impl Error for HttpError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Request(error) => Some(error),
-            Self::Read(error) => Some(error),
-            Self::Json(error) => Some(error),
-        }
     }
 }

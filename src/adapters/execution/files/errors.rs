@@ -1,51 +1,29 @@
-use std::{fmt, io};
+use std::io;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(super) enum WorkspaceError {
+    #[error("tool unavailable for this workspace")]
     Unavailable,
+    #[error("invalid tool arguments")]
     Arguments,
+    #[error("expected a relative workspace path")]
     InvalidPath,
+    #[error("expected a regular file with a single link")]
     InvalidFile,
+    #[error("expected UTF-8 text without NUL bytes")]
     InvalidText,
+    #[error("file operation exceeds size limit")]
     TooLarge,
+    #[error("old text must match exactly once")]
     NotUnique,
+    #[error("file changed during edit")]
     Changed,
-    Io(io::Error),
-}
-
-impl From<io::Error> for WorkspaceError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
+    #[error("{0}")]
+    Io(#[from] io::Error),
 }
 
 impl From<rustix::io::Errno> for WorkspaceError {
     fn from(error: rustix::io::Errno) -> Self {
         Self::Io(error.into())
-    }
-}
-
-impl fmt::Display for WorkspaceError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Unavailable => "tool unavailable for this workspace",
-            Self::Arguments => "invalid tool arguments",
-            Self::InvalidPath => "expected a relative workspace path",
-            Self::InvalidFile => "expected a regular file with a single link",
-            Self::InvalidText => "expected UTF-8 text without NUL bytes",
-            Self::TooLarge => "file operation exceeds size limit",
-            Self::NotUnique => "old text must match exactly once",
-            Self::Changed => "file changed during edit",
-            Self::Io(error) => return error.fmt(f),
-        })
-    }
-}
-
-impl std::error::Error for WorkspaceError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(error) => Some(error),
-            _ => None,
-        }
     }
 }

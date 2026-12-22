@@ -1,4 +1,4 @@
-use std::{fmt, io};
+use std::io;
 use tokio::task::JoinError;
 use zbus::fdo;
 
@@ -15,66 +15,36 @@ impl From<InvalidSessionId> for fdo::Error {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(super) enum AgentError {
+    #[error("expected a sealed descriptor containing a nonempty API key")]
     InvalidCredential,
-    Connection(ConnectionError),
+    #[error("{0}")]
+    Connection(#[from] ConnectionError),
+    #[error("provide at most one storage directory descriptor")]
     InvalidDirectory,
-    InvalidWorkspace(io::Error),
+    #[error("expected a workspace directory descriptor")]
+    InvalidWorkspace(#[source] io::Error),
+    #[error("session not open on this connection")]
     NotOwner,
+    #[error("session busy or session limit reached")]
     Busy,
-    Storage(StorageError),
-    Conversation(ConversationError),
+    #[error("{0}")]
+    Storage(#[source] StorageError),
+    #[error("{0}")]
+    Conversation(#[source] ConversationError),
+    #[error("invalid model or prompt")]
     InvalidInput,
+    #[error("invalid context scope, label or text")]
     InvalidContext,
+    #[error("missing caller")]
     MissingCaller,
-    RunId(TracedError),
-    Worker(TracedError),
-    SessionState(TracedError),
-}
-
-impl fmt::Display for AgentError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidCredential => {
-                f.write_str("expected a sealed descriptor containing a nonempty API key")
-            }
-            Self::Connection(error) => error.fmt(f),
-            Self::InvalidWorkspace(_) => f.write_str("expected a workspace directory descriptor"),
-            Self::InvalidDirectory => {
-                f.write_str("provide at most one storage directory descriptor")
-            }
-            Self::NotOwner => f.write_str("session not open on this connection"),
-            Self::Busy => f.write_str("session busy or session limit reached"),
-            Self::Storage(error) => error.fmt(f),
-            Self::Conversation(error) => error.fmt(f),
-            Self::InvalidInput => f.write_str("invalid model or prompt"),
-            Self::InvalidContext => f.write_str("invalid context scope, label or text"),
-            Self::MissingCaller => f.write_str("missing caller"),
-            Self::RunId(_) => f.write_str("cannot generate run ID"),
-            Self::Worker(_) => f.write_str("agent worker stopped"),
-            Self::SessionState(_) => f.write_str("could not access session state"),
-        }
-    }
-}
-
-impl std::error::Error for AgentError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Connection(error) => Some(error),
-            Self::RunId(error) | Self::Worker(error) | Self::SessionState(error) => Some(error),
-            Self::InvalidWorkspace(error) => Some(error),
-            Self::Storage(error) => Some(error),
-            Self::Conversation(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<ConnectionError> for AgentError {
-    fn from(error: ConnectionError) -> Self {
-        Self::Connection(error)
-    }
+    #[error("cannot generate run ID")]
+    RunId(#[source] TracedError),
+    #[error("agent worker stopped")]
+    Worker(#[source] TracedError),
+    #[error("could not access session state")]
+    SessionState(#[source] TracedError),
 }
 
 impl From<KeyringError> for AgentError {

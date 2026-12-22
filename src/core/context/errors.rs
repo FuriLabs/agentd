@@ -1,18 +1,7 @@
-use std::fmt;
-
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ContextError {
+    #[error("invalid context label")]
     InvalidLabel,
+    #[error("invalid context text")]
     InvalidText,
 }
-
-impl fmt::Display for ContextError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::InvalidLabel => "invalid context label",
-            Self::InvalidText => "invalid context text",
-        })
-    }
-}
-
-impl std::error::Error for ContextError {}

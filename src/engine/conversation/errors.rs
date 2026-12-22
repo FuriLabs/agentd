@@ -1,48 +1,23 @@
 use crate::engine::agent::turn::RecordedTurnError;
-use std::fmt;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ConversationError {
+    #[error("sharing saved history and retained context requires approval")]
     SharingRequired,
+    #[error("invalid context label, text or lifetime")]
     InvalidContext,
+    #[error("persistent context requires a persistent session")]
     NeedsStorage,
+    #[error("the latest exchange is not a text exchange")]
     UnsupportedHistory,
+    #[error("the combined context exceeds 32 KiB")]
     TooLarge,
+    #[error("session unavailable; reopen it before retrying")]
     Closed,
-    Turn(RecordedTurnError),
+    #[error("{0}")]
+    Turn(#[from] RecordedTurnError),
+    #[error("run cancelled")]
     Cancelled,
+    #[error("turn ended without a saved reply")]
     MissingReply,
-}
-
-impl From<RecordedTurnError> for ConversationError {
-    fn from(error: RecordedTurnError) -> Self {
-        Self::Turn(error)
-    }
-}
-
-impl fmt::Display for ConversationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SharingRequired => {
-                f.write_str("sharing saved history and retained context requires approval")
-            }
-            Self::InvalidContext => f.write_str("invalid context label, text or lifetime"),
-            Self::NeedsStorage => f.write_str("persistent context requires a persistent session"),
-            Self::UnsupportedHistory => f.write_str("the latest exchange is not a text exchange"),
-            Self::TooLarge => f.write_str("the combined context exceeds 32 KiB"),
-            Self::Closed => f.write_str("session unavailable; reopen it before retrying"),
-            Self::Turn(error) => error.fmt(f),
-            Self::Cancelled => f.write_str("run cancelled"),
-            Self::MissingReply => f.write_str("turn ended without a saved reply"),
-        }
-    }
-}
-
-impl std::error::Error for ConversationError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Turn(error) => Some(error),
-            _ => None,
-        }
-    }
 }

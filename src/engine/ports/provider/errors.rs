@@ -1,42 +1,17 @@
 use std::fmt;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ConnectionError {
+    #[error("select an account with SwitchProvider first")]
     NoSelection,
+    #[error("invalid provider endpoint: use HTTPS or loopback HTTP")]
     InvalidEndpoint,
+    #[error("invalid provider profile")]
     InvalidProfile,
-    Credential(Box<dyn std::error::Error + Send + Sync>),
-    Provider(ProviderError),
-}
-
-impl From<ProviderError> for ConnectionError {
-    fn from(error: ProviderError) -> Self {
-        Self::Provider(error)
-    }
-}
-
-impl fmt::Display for ConnectionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoSelection => f.write_str("select an account with SwitchProvider first"),
-            Self::InvalidProfile => f.write_str("invalid provider profile"),
-            Self::InvalidEndpoint => {
-                f.write_str("invalid provider endpoint: use HTTPS or loopback HTTP")
-            }
-            Self::Credential(error) => error.fmt(f),
-            Self::Provider(error) => error.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for ConnectionError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Credential(error) => Some(error.as_ref()),
-            Self::Provider(error) => Some(error),
-            _ => None,
-        }
-    }
+    #[error("{0}")]
+    Credential(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("{0}")]
+    Provider(#[from] ProviderError),
 }
 
 /// A provider could not produce a usable reply.
@@ -74,6 +49,7 @@ impl fmt::Display for ProviderError {
     }
 }
 
+// Diagnostics downcast the underlying error, not the Arc returned by a derived source().
 impl std::error::Error for ProviderError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
