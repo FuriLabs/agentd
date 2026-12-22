@@ -1,0 +1,480 @@
+//! One owner-directed event stream per accepted request. The conversation stays
+//! reserved until the worker has finished writing the transcript.
+use super::{
+    AgentError,
+    chat::{Chat, ChatState},
+};
+use crate::adapters::{execution::files::Workspace, logging::ErrorReport, storage::Transcript};
+use crate::configs::dbus::EVENT_QUEUE;
+use crate::core::{
+    context::ContextField,
+    conversation::{Message, ToolOutcome, ToolRequest},
+    tools::Tool,
+};
+use crate::engine::{
+    conversation::{Conversation, ConversationError, TurnInput},
+    ports::{
+        provider::{Provider, ProviderError, ProviderReplyPart},
+        tools::ToolExecutor,
+    },
+    runs::RunId,
+};
+use crate::utils::random_u128;
+use std::{collections::HashMap, sync::Arc};
+use tokio::sync::{OwnedMutexGuard, mpsc};
+use zbus::{OwnedVariant, Variant, fdo, message::Header, object_server::SignalEmitter};
+
+pub(super) enum Operation {
+    Ask {
+        prompt: String,
+        share_history: bool,
+        fields: Vec<ContextField>,
+        workspace: Option<Workspace>,
+    },
+    Compact,
+}
+
+#[derive(Default)]
+pub(super) enum RunPhase {
+    #[default]
+    Idle,
+    Active {
+        activity: Activity,
+        amendment_bytes_left: usize,
+        amendment: Option<String>,
+    },
+    Cancelling,
+    Completed(Arc<str>),
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Activity {
+    Starting,
+    Thinking,
+    Reading,
+    Compacting,
+}
+
+impl RunPhase {
+    fn started(amendment_bytes_left: usize) -> Self {
+        Self::Active {
+            activity: Activity::Starting,
+            amendment_bytes_left,
+            amendment: None,
+        }
+    }
+
+    pub(super) fn is_busy(&self) -> bool {
+        matches!(self, Self::Active { .. } | Self::Cancelling)
+    }
+
+    pub(super) fn run_status(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Active {
+                activity: Activity::Starting,
+                ..
+            } => "started",
+            Self::Active { .. } | Self::Cancelling => "progress",
+            Self::Completed(_) => "completed",
+            Self::Failed(_) => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub(super) fn agent_status(&self) -> &'static str {
+        match self {
+            Self::Active { activity, .. } => match activity {
+                Activity::Starting | Activity::Thinking => "thinking",
+                Activity::Reading => "reading",
+                Activity::Compacting => "compacting",
+            },
+            Self::Cancelling => "cancelling",
+            _ => "idle",
+        }
+    }
+
+    pub(super) fn result(&self) -> fdo::Result<String> {
+        match self {
+            Self::Completed(text) => Ok(text.to_string()),
+            Self::Failed(message) => Err(fdo::Error::Failed(message.clone())),
+            Self::Cancelled => Err(fdo::Error::Failed("run cancelled".into())),
+            _ => Err(fdo::Error::Failed("result not ready".into())),
+        }
+    }
+
+    // One amendment may be queued until the first provider reply is processed.
+    pub(super) fn queue_amendment(&mut self, prompt: String) -> bool {
+        let Self::Active {
+            amendment_bytes_left,
+            amendment,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if prompt.len() > *amendment_bytes_left {
+            return false;
+        }
+        *amendment_bytes_left = 0;
+        *amendment = Some(prompt);
+        true
+    }
+
+    fn take_amendment(&mut self) -> Option<String> {
+        let Self::Active {
+            amendment_bytes_left,
+            amendment,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        *amendment_bytes_left = 0;
+        amendment.take()
+    }
+}
+
+enum Event {
+    Activity(Activity),
+    Delta(String),
+    ToolRequested(String, HashMap<String, OwnedVariant>),
+    ToolCompleted(String, bool),
+}
+
+struct ObservedWorkspace {
+    workspace: Workspace,
+    events: mpsc::Sender<Event>,
+}
+
+impl ToolExecutor for ObservedWorkspace {
+    fn tools(&self) -> &[Tool] {
+        self.workspace.tools()
+    }
+
+    fn execute(&mut self, request: &ToolRequest) -> ToolOutcome {
+        let name = request.name().to_owned();
+        let args = request
+            .arguments()
+            .iter()
+            .filter_map(|(key, value)| {
+                let arg = if let Some(text) = value.as_str() {
+                    OwnedVariant::from(zbus::Str::from(text.to_owned()))
+                } else {
+                    OwnedVariant::from(value.as_u64()?)
+                };
+                Some((key.clone(), arg))
+            })
+            .collect();
+        // Losing the signal receiver must not interrupt recording a tool outcome.
+        let _ = self
+            .events
+            .blocking_send(Event::ToolRequested(name.clone(), args));
+        let outcome = self.workspace.execute(request);
+        let _ = self.events.blocking_send(Event::ToolCompleted(
+            name,
+            matches!(outcome, ToolOutcome::Succeeded(_)),
+        ));
+        outcome
+    }
+}
+
+struct ObservedProvider {
+    inner: Box<dyn Provider>,
+    events: mpsc::Sender<Event>,
+    chat: Chat,
+}
+
+impl Provider for ObservedProvider {
+    fn complete(&mut self, messages: &[Message]) -> Result<Vec<ProviderReplyPart>, ProviderError> {
+        let _ = self
+            .events
+            .blocking_send(Event::Activity(Activity::Compacting));
+        self.inner.complete(messages)
+    }
+
+    fn complete_with_tools(
+        &mut self,
+        messages: &[Message],
+        tools: &[Tool],
+    ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
+        let _ = self
+            .events
+            .blocking_send(Event::Activity(Activity::Thinking));
+        if !tools.is_empty() {
+            return self.inner.complete_with_tools(messages, tools);
+        }
+        self.inner.stream_text(messages, &mut |text| {
+            if self.chat.is_cancelling() {
+                return false;
+            }
+            self.events
+                .blocking_send(Event::Delta(text.to_owned()))
+                .is_ok()
+        })
+    }
+}
+
+impl Chat {
+    pub(super) fn submit_run(
+        &self,
+        header: &Header<'_>,
+        emitter: SignalEmitter<'_>,
+        operation: Operation,
+    ) -> fdo::Result<String> {
+        let conversation = self.reserve_conversation(header)?;
+        let id = RunId::new(random_u128().map_err(|e| AgentError::RunId(e.into()))?);
+        let (events, receiver) = mpsc::channel(EVENT_QUEUE);
+        let model = self.owner_state(header)?.model.clone();
+        if !TurnInput::is_valid_model(&model) {
+            return Err(AgentError::InvalidInput.into());
+        }
+        let input = self.prepare_turn(operation, &model, &events);
+        let amendment_bytes = match &input {
+            Some(input) if !input.is_valid() => return Err(AgentError::InvalidInput.into()),
+            Some(input) => conversation
+                .amendment_budget(input)
+                .map_err(AgentError::Conversation)?,
+            None => 0,
+        };
+        {
+            let mut state = self.owner_state(header)?;
+            state.run_id = Some(id);
+            state.phase = RunPhase::started(amendment_bytes);
+        }
+        let chat = self.clone();
+        let emitter = self.owner_emitter(emitter);
+        tokio::spawn(async move {
+            chat.publish_run_status(&emitter, id).await;
+            let worker = chat.clone();
+            let task = tokio::task::spawn_blocking(move || {
+                worker.execute_run(id, conversation, model, input, events)
+            });
+            // Drain the bounded channel before joining: the worker may be waiting to send.
+            chat.forward_progress(&emitter, id, receiver).await;
+            let result = task
+                .await
+                .map_err(AgentError::from)
+                .and_then(|result| result);
+            if let Err(error) = chat.finish_run(&emitter, id, result).await {
+                ErrorReport::log("run", "could not report run outcome", &error);
+            }
+        });
+        Ok(id.as_u128().to_string())
+    }
+
+    /// Compaction has no user prompt, amendment or workspace.
+    fn prepare_turn(
+        &self,
+        operation: Operation,
+        model: &str,
+        events: &mpsc::Sender<Event>,
+    ) -> Option<TurnInput> {
+        let Operation::Ask {
+            prompt,
+            share_history,
+            fields,
+            workspace,
+        } = operation
+        else {
+            return None;
+        };
+        let chat = self.clone();
+        let tools = workspace.map(|workspace| {
+            Box::new(ObservedWorkspace {
+                workspace,
+                events: events.clone(),
+            }) as Box<dyn ToolExecutor + Send>
+        });
+        Some(TurnInput {
+            prompt,
+            share_history,
+            model: model.to_owned(),
+            context: fields,
+            tools,
+            take_amendment: Some(Box::new(move || {
+                chat.lock_state().ok()?.phase.take_amendment()
+            })),
+        })
+    }
+
+    fn is_cancelling(&self) -> bool {
+        self.lock_state()
+            .is_ok_and(|state| matches!(state.phase, RunPhase::Cancelling))
+    }
+
+    fn execute_run(
+        &self,
+        id: RunId,
+        mut conversation: OwnedMutexGuard<Conversation<Transcript>>,
+        model: String,
+        input: Option<TurnInput>,
+        events: mpsc::Sender<Event>,
+    ) -> Result<String, AgentError> {
+        let account = {
+            let state = self.lock_state()?;
+            if matches!(state.phase, RunPhase::Cancelling) {
+                return Err(AgentError::Conversation(ConversationError::Cancelled));
+            }
+            state.account.clone()
+        };
+        let connect = |model: &str| {
+            // Cancellation may have arrived between submission and run admission.
+            if self.is_cancelling() {
+                let _ = self.runs.request_cancel(id);
+                return Err(ProviderError::Unavailable.into());
+            }
+            let inner = (self.connect)(account.as_deref(), model)?;
+            Ok(Box::new(ObservedProvider {
+                inner,
+                events: events.clone(),
+                chat: self.clone(),
+            }) as Box<dyn Provider>)
+        };
+        let result = match input {
+            Some(input) => conversation.send(&self.runs, id, input, connect),
+            None => conversation
+                .compact(&self.runs, id, &model, true, connect)
+                .map(|()| String::new()),
+        };
+        self.lock_state()?.context_bytes = conversation.context_bytes();
+        result.map_err(AgentError::Conversation)
+    }
+
+    pub(super) fn request_cancel(
+        &self,
+        state: &mut ChatState,
+    ) -> Result<Option<RunId>, AgentError> {
+        let Some(run) = state.run_id else {
+            return Ok(None);
+        };
+        if !state.phase.is_busy() {
+            return Ok(None);
+        }
+        let accepted = self
+            .runs
+            .request_cancel(run)
+            .map_err(|_| AgentError::Busy)?;
+        // Before admission the worker observes Cancelling on entry. Once progress
+        // was reported, a released coordinator slot means it is too late.
+        if !accepted
+            && !matches!(
+                state.phase,
+                RunPhase::Active {
+                    activity: Activity::Starting,
+                    ..
+                } | RunPhase::Cancelling
+            )
+        {
+            return Ok(None);
+        }
+        state.phase = RunPhase::Cancelling;
+        Ok(Some(run))
+    }
+
+    pub(super) async fn publish_run_status(&self, emitter: &SignalEmitter<'_>, id: RunId) {
+        let run = id.as_u128().to_string();
+        let values = {
+            let Ok(state) = self.lock_state() else { return };
+            if state.run_id != Some(id) {
+                return;
+            }
+            HashMap::from([
+                ("RunId", Variant::from(run.as_str())),
+                ("RunStatus", Variant::from(state.phase.run_status())),
+                ("InUse", Variant::from(state.phase.is_busy())),
+                ("AgentStatus", Variant::from(state.phase.agent_status())),
+                ("ContextBytes", Variant::from(state.context_bytes as u64)),
+            ])
+        };
+        if let Err(error) = Self::emit_properties_changed(emitter, values).await {
+            ErrorReport::log("run", "could not send status", &error);
+        }
+    }
+
+    async fn forward_progress(
+        &self,
+        emitter: &SignalEmitter<'_>,
+        id: RunId,
+        mut receiver: mpsc::Receiver<Event>,
+    ) {
+        let run = id.as_u128().to_string();
+        while let Some(event) = receiver.recv().await {
+            let sent = match event {
+                Event::Activity(activity) => {
+                    self.report_activity(emitter, id, activity).await;
+                    continue;
+                }
+                Event::Delta(text) => Self::message_delta(emitter, &run, &text).await,
+                Event::ToolRequested(name, args) => {
+                    self.report_activity(emitter, id, Activity::Reading).await;
+                    Self::tool_requested(emitter, &run, &name, args).await
+                }
+                Event::ToolCompleted(name, success) => {
+                    Self::tool_completed(emitter, &run, &name, success).await
+                }
+            };
+            if let Err(error) = sent {
+                ErrorReport::log("run", "could not send progress", &error);
+            }
+        }
+    }
+
+    async fn report_activity(&self, emitter: &SignalEmitter<'_>, id: RunId, activity: Activity) {
+        if let Ok(mut state) = self.lock_state()
+            && let RunPhase::Active {
+                activity: current, ..
+            } = &mut state.phase
+        {
+            *current = activity;
+        }
+        self.publish_run_status(emitter, id).await;
+    }
+
+    // Make GetResult available before notifying the client.
+    async fn set_terminal_phase(
+        &self,
+        emitter: &SignalEmitter<'_>,
+        id: RunId,
+        phase: RunPhase,
+    ) -> Result<(), AgentError> {
+        self.lock_state()?.phase = phase;
+        self.publish_run_status(emitter, id).await;
+        Ok(())
+    }
+
+    async fn finish_run(
+        &self,
+        emitter: &SignalEmitter<'_>,
+        id: RunId,
+        result: Result<String, AgentError>,
+    ) -> fdo::Result<()> {
+        let run = id.as_u128().to_string();
+        match result {
+            Ok(text) => {
+                let reply: Arc<str> = text.into();
+                self.set_terminal_phase(emitter, id, RunPhase::Completed(reply.clone()))
+                    .await?;
+                if !reply.is_empty() {
+                    Self::message_received(emitter, &run, &reply).await?;
+                }
+                Self::run_completed(emitter, &run).await?;
+            }
+            Err(AgentError::Conversation(ConversationError::Cancelled)) => {
+                self.set_terminal_phase(emitter, id, RunPhase::Cancelled)
+                    .await?;
+                Self::run_cancelled(emitter, &run).await?;
+            }
+            Err(error) => {
+                let message = error.to_string();
+                ErrorReport::log("run", &message, &error);
+                self.set_terminal_phase(emitter, id, RunPhase::Failed(message.clone()))
+                    .await?;
+                Self::run_failed(emitter, &run, &message).await?;
+            }
+        }
+        Ok(())
+    }
+}

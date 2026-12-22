@@ -1,0 +1,477 @@
+use super::{
+    Agent, AgentError, Connect, Credentials, ProviderAccount,
+    run::{Operation, RunPhase},
+};
+use crate::adapters::{
+    execution::{WorkspaceAccess, files::Workspace},
+    storage::Transcript,
+};
+use crate::configs::{context::MAX_BYTES, dbus::CHAT_INTERFACE};
+use crate::core::context::{ContextField, ContextLifetime};
+use crate::engine::{
+    conversation::{Conversation, ConversationError, TurnInput},
+    ports::history::Journal,
+    runs::{RunCoordinator, RunId, SessionId},
+};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard},
+};
+use tokio::sync::OwnedMutexGuard;
+use zbus::{
+    OwnedFd, OwnedVariant, Variant, fdo, message::Header, names::OwnedUniqueName,
+    object_server::SignalEmitter,
+};
+
+/// A worker reserves the conversation for the whole run. Status and cancellation
+/// use a separate, short-lived lock so the owner can still interact with the chat.
+#[derive(Clone)]
+pub(super) struct Chat {
+    pub(super) id: SessionId,
+    owner: OwnedUniqueName,
+    persistent: bool,
+    conversation: Arc<tokio::sync::Mutex<Conversation<Transcript>>>,
+    state: Arc<Mutex<ChatState>>,
+    credentials: Arc<Credentials>,
+    pub(super) runs: Arc<RunCoordinator>,
+    pub(super) connect: Connect,
+}
+
+#[derive(Default)]
+pub(super) struct ChatState {
+    open: bool,
+    pub(super) account: Option<Arc<ProviderAccount>>,
+    pub(super) model: String,
+    pub(super) context_bytes: usize,
+    pub(super) run_id: Option<RunId>,
+    pub(super) phase: RunPhase,
+}
+
+impl Chat {
+    pub(super) fn new(
+        agent: &Agent,
+        owner: OwnedUniqueName,
+        conversation: Conversation<Transcript>,
+    ) -> Self {
+        Self {
+            id: conversation.session_id(),
+            owner,
+            persistent: conversation.storage.persistent(),
+            state: Arc::new(Mutex::new(ChatState {
+                context_bytes: conversation.context_bytes(),
+                ..ChatState::default()
+            })),
+            conversation: Arc::new(tokio::sync::Mutex::new(conversation)),
+            credentials: agent.credentials.clone(),
+            runs: agent.runs.clone(),
+            connect: agent.connect,
+        }
+    }
+
+    pub(super) fn activate(&self) -> Result<(), AgentError> {
+        self.lock_state()?.open = true;
+        Ok(())
+    }
+
+    pub(super) fn lock_state(&self) -> Result<MutexGuard<'_, ChatState>, AgentError> {
+        Ok(self.state.lock()?)
+    }
+
+    pub(super) fn is_owner(&self, header: &Header<'_>) -> bool {
+        header.sender() == Some(&*self.owner)
+    }
+
+    pub(super) fn owner_state(
+        &self,
+        header: &Header<'_>,
+    ) -> Result<MutexGuard<'_, ChatState>, AgentError> {
+        let state = self.lock_state()?;
+        if !state.open || !self.is_owner(header) {
+            return Err(AgentError::NotOwner);
+        }
+        Ok(state)
+    }
+
+    fn property_state(
+        &self,
+        header: Option<Header<'_>>,
+    ) -> Result<MutexGuard<'_, ChatState>, AgentError> {
+        self.owner_state(&header.ok_or(AgentError::MissingCaller)?)
+    }
+
+    pub(super) fn reserve_conversation(
+        &self,
+        header: &Header<'_>,
+    ) -> Result<OwnedMutexGuard<Conversation<Transcript>>, AgentError> {
+        let state = self.owner_state(header)?;
+        if state.phase.is_busy() {
+            return Err(AgentError::Busy);
+        }
+        self.conversation
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| AgentError::Busy)
+    }
+
+    pub(super) fn close(&self, header: &Header<'_>) -> Result<(), AgentError> {
+        let _reservation = self.reserve_conversation(header)?;
+        self.owner_state(header)?.open = false;
+        Ok(())
+    }
+
+    pub(super) fn disconnect(&self) -> Result<(), AgentError> {
+        let mut state = self.lock_state()?;
+        state.open = false;
+        self.request_cancel(&mut state)?;
+        Ok(())
+    }
+
+    pub(super) fn owner_emitter(&self, emitter: SignalEmitter<'_>) -> SignalEmitter<'static> {
+        emitter
+            .into_owned()
+            .set_destination(self.owner.inner().clone().into())
+    }
+
+    pub(super) async fn emit_properties_changed(
+        emitter: &SignalEmitter<'_>,
+        values: HashMap<&str, Variant<'_>>,
+    ) -> zbus::Result<()> {
+        emitter
+            .emit(
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                &(CHAT_INTERFACE, values, Vec::<&str>::new()),
+            )
+            .await
+    }
+}
+
+#[zbus::interface(name = "io.furios.Agentd.Chat")]
+impl Chat {
+    #[zbus(out_args("success"))]
+    async fn switch_provider(
+        &self,
+        endpoint: String,
+        profile: String,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<bool> {
+        let _reservation = self.reserve_conversation(&header)?;
+        let credentials = self.credentials.clone();
+        let Some(account) =
+            tokio::task::spawn_blocking(move || credentials.lookup(&endpoint, &profile))
+                .await
+                .map_err(AgentError::from)??
+        else {
+            return Ok(false);
+        };
+        let account = Arc::new(account);
+        self.owner_state(&header)?.account = Some(account.clone());
+        Self::emit_properties_changed(
+            &self.owner_emitter(emitter),
+            HashMap::from([
+                ("Provider", Variant::from(account.endpoint())),
+                ("Profile", Variant::from(account.profile())),
+            ]),
+        )
+        .await?;
+        Ok(true)
+    }
+
+    #[zbus(out_args("run_id"))]
+    fn ask(
+        &self,
+        prompt: String,
+        share_history: bool,
+        context: Vec<(String, String, String)>,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<String> {
+        let mut fields = Vec::with_capacity(context.len());
+        for (scope, label, text) in context {
+            let lifetime = match scope.as_str() {
+                "turn" => ContextLifetime::Turn,
+                "session" => ContextLifetime::Session,
+                "persistent" => ContextLifetime::Persistent,
+                _ => return Err(AgentError::InvalidContext.into()),
+            };
+            fields.push(
+                ContextField::try_new(lifetime, label, text)
+                    .map_err(|_| AgentError::InvalidContext)?,
+            );
+        }
+        self.submit_run(
+            &header,
+            emitter,
+            Operation::Ask {
+                prompt,
+                share_history,
+                fields,
+                workspace: None,
+            },
+        )
+    }
+
+    #[zbus(out_args("run_id"))]
+    fn ask_with_read_only_workspace(
+        &self,
+        prompt: String,
+        share_history: bool,
+        directory: OwnedFd,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<String> {
+        drop(self.owner_state(&header)?);
+        let workspace = Workspace::new(directory.into(), WorkspaceAccess::ReadOnly)
+            .map_err(AgentError::InvalidWorkspace)?;
+        self.submit_run(
+            &header,
+            emitter,
+            Operation::Ask {
+                prompt,
+                share_history,
+                fields: Vec::new(),
+                workspace: Some(workspace),
+            },
+        )
+    }
+
+    #[zbus(out_args("run_id"))]
+    fn compact(
+        &self,
+        share_history: bool,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<String> {
+        drop(self.owner_state(&header)?);
+        if !share_history {
+            return Err(AgentError::Conversation(ConversationError::SharingRequired).into());
+        }
+        self.submit_run(&header, emitter, Operation::Compact)
+    }
+
+    #[zbus(out_args("success"))]
+    fn amend_prompt(
+        &self,
+        prompt: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<bool> {
+        let mut state = self.owner_state(&header)?;
+        if prompt.trim().is_empty() || prompt.contains('\0') || prompt.len() > MAX_BYTES {
+            return Err(AgentError::InvalidInput.into());
+        }
+        Ok(state.phase.queue_amendment(prompt))
+    }
+
+    #[zbus(out_args("success"))]
+    async fn cancel(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<bool> {
+        let cancelled = {
+            let mut state = self.owner_state(&header)?;
+            self.request_cancel(&mut state)?
+        };
+        let Some(run_id) = cancelled else {
+            return Ok(false);
+        };
+        self.publish_run_status(&self.owner_emitter(emitter), run_id)
+            .await;
+        Ok(true)
+    }
+
+    #[zbus(out_args("reply"))]
+    fn get_result(&self, run_id: &str, #[zbus(header)] header: Header<'_>) -> fdo::Result<String> {
+        let state = self.owner_state(&header)?;
+        if state
+            .run_id
+            .is_none_or(|id| id.as_u128().to_string() != run_id)
+        {
+            return Err(fdo::Error::InvalidArgs("unknown run".into()));
+        }
+        state.phase.result()
+    }
+
+    #[zbus(out_args("history"))]
+    async fn export(&self, #[zbus(header)] header: Header<'_>) -> fdo::Result<Vec<u8>> {
+        let conversation = self.reserve_conversation(&header)?;
+        Ok(
+            tokio::task::spawn_blocking(move || conversation.storage.export())
+                .await
+                .map_err(AgentError::from)?
+                .map_err(AgentError::Storage)?,
+        )
+    }
+
+    #[zbus(out_args("success"))]
+    async fn import(
+        &self,
+        history: Vec<u8>,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<bool> {
+        let mut conversation = self.reserve_conversation(&header)?;
+        let chat = self.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            conversation
+                .import_history(&history)
+                .map_err(AgentError::Storage)?;
+            let bytes = conversation.context_bytes();
+            chat.lock_state()?.context_bytes = bytes;
+            Ok::<_, AgentError>(bytes as u64)
+        })
+        .await
+        .map_err(AgentError::from)??;
+        Self::emit_properties_changed(
+            &self.owner_emitter(emitter),
+            HashMap::from([("ContextBytes", Variant::from(bytes))]),
+        )
+        .await?;
+        Ok(true)
+    }
+
+    #[zbus(out_args("usage"))]
+    fn get_usage_info(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<HashMap<String, OwnedVariant>> {
+        let state = self.owner_state(&header)?;
+        Ok(HashMap::from([
+            (
+                "context_bytes".into(),
+                OwnedVariant::from(state.context_bytes as u64),
+            ),
+            ("context_limit".into(), OwnedVariant::from(MAX_BYTES as u64)),
+        ]))
+    }
+
+    #[zbus(property)]
+    fn id(&self, #[zbus(header)] header: Option<Header<'_>>) -> fdo::Result<String> {
+        drop(self.property_state(header)?);
+        Ok(self.id.as_u128().to_string())
+    }
+    #[zbus(property)]
+    fn persistent(&self, #[zbus(header)] header: Option<Header<'_>>) -> fdo::Result<bool> {
+        drop(self.property_state(header)?);
+        Ok(self.persistent)
+    }
+    #[zbus(property)]
+    fn in_use(&self, #[zbus(header)] header: Option<Header<'_>>) -> fdo::Result<bool> {
+        Ok(self.property_state(header)?.phase.is_busy())
+    }
+    #[zbus(property)]
+    fn provider(&self, #[zbus(header)] header: Option<Header<'_>>) -> fdo::Result<String> {
+        let state = self.property_state(header)?;
+        Ok(state
+            .account
+            .as_deref()
+            .map_or("", ProviderAccount::endpoint)
+            .to_owned())
+    }
+    #[zbus(property)]
+    fn profile(&self, #[zbus(header)] header: Option<Header<'_>>) -> fdo::Result<String> {
+        let state = self.property_state(header)?;
+        Ok(state
+            .account
+            .as_deref()
+            .map_or("", ProviderAccount::profile)
+            .to_owned())
+    }
+    // Disable zbus's automatic broadcast. The setter notifies only the owner.
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn agent_model(&self, #[zbus(header)] header: Option<Header<'_>>) -> fdo::Result<String> {
+        Ok(self.property_state(header)?.model.clone())
+    }
+    #[zbus(property)]
+    async fn set_agent_model(
+        &self,
+        model: String,
+        #[zbus(header)] header: Option<Header<'_>>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        let header = header.ok_or(AgentError::MissingCaller)?;
+        let _reservation = self.reserve_conversation(&header)?;
+        if !TurnInput::is_valid_model(&model) {
+            return Err(AgentError::InvalidInput.into());
+        }
+        self.owner_state(&header)?.model = model.clone();
+        Self::emit_properties_changed(
+            &self.owner_emitter(emitter),
+            HashMap::from([("AgentModel", Variant::from(model.as_str()))]),
+        )
+        .await?;
+        Ok(())
+    }
+    #[zbus(property)]
+    fn agent_status(
+        &self,
+        #[zbus(header)] header: Option<Header<'_>>,
+    ) -> fdo::Result<&'static str> {
+        Ok(self.property_state(header)?.phase.agent_status())
+    }
+    #[zbus(property)]
+    fn run_status(&self, #[zbus(header)] header: Option<Header<'_>>) -> fdo::Result<&'static str> {
+        Ok(self.property_state(header)?.phase.run_status())
+    }
+    #[zbus(property)]
+    fn run_id(&self, #[zbus(header)] header: Option<Header<'_>>) -> fdo::Result<String> {
+        Ok(self
+            .property_state(header)?
+            .run_id
+            .map(|id| id.as_u128().to_string())
+            .unwrap_or_default())
+    }
+    #[zbus(property)]
+    fn context_bytes(&self, #[zbus(header)] header: Option<Header<'_>>) -> fdo::Result<u64> {
+        Ok(self.property_state(header)?.context_bytes as u64)
+    }
+    #[zbus(property)]
+    fn context_limit(&self, #[zbus(header)] header: Option<Header<'_>>) -> fdo::Result<u64> {
+        drop(self.property_state(header)?);
+        Ok(MAX_BYTES as u64)
+    }
+
+    #[zbus(signal)]
+    pub(super) async fn message_delta(
+        emitter: &SignalEmitter<'_>,
+        run_id: &str,
+        text: &str,
+    ) -> zbus::Result<()>;
+    #[zbus(signal)]
+    pub(super) async fn message_received(
+        emitter: &SignalEmitter<'_>,
+        run_id: &str,
+        message: &str,
+    ) -> zbus::Result<()>;
+    #[zbus(signal)]
+    pub(super) async fn tool_requested(
+        emitter: &SignalEmitter<'_>,
+        run_id: &str,
+        tool: &str,
+        arguments: HashMap<String, OwnedVariant>,
+    ) -> zbus::Result<()>;
+    #[zbus(signal)]
+    pub(super) async fn tool_completed(
+        emitter: &SignalEmitter<'_>,
+        run_id: &str,
+        tool: &str,
+        success: bool,
+    ) -> zbus::Result<()>;
+    #[zbus(signal)]
+    pub(super) async fn run_completed(
+        emitter: &SignalEmitter<'_>,
+        run_id: &str,
+    ) -> zbus::Result<()>;
+    #[zbus(signal)]
+    pub(super) async fn run_failed(
+        emitter: &SignalEmitter<'_>,
+        run_id: &str,
+        error: &str,
+    ) -> zbus::Result<()>;
+    #[zbus(signal)]
+    pub(super) async fn run_cancelled(
+        emitter: &SignalEmitter<'_>,
+        run_id: &str,
+    ) -> zbus::Result<()>;
+}

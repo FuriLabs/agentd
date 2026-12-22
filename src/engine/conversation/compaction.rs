@@ -121,7 +121,11 @@ impl<S: Journal> Conversation<S> {
         }
         let request = TurnRequest::new(self.id, run, INSTRUCTIONS);
         let outcome = request.coordinate(runs, |cancel| {
-            let mut provider = connect(model)?;
+            let provider = connect(model);
+            if cancel.is_requested() {
+                return Ok(RunOutcome::Cancelled);
+            }
+            let mut provider = provider?;
             self.summarize(run, provider.as_mut(), cancel)?;
             if cancel.is_requested() {
                 return Ok(RunOutcome::Cancelled);
@@ -129,7 +133,7 @@ impl<S: Journal> Conversation<S> {
             Ok(RunOutcome::Completed)
         })?;
         if outcome != RunOutcome::Completed {
-            return Err(ConversationError::MissingReply);
+            return Err(ConversationError::Cancelled);
         }
         Ok(())
     }

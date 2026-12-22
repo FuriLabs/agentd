@@ -1,6 +1,9 @@
 //! Credential provisioning for saved provider accounts.
 use super::AgentError;
-use crate::adapters::{keyring::Keyring, providers::ProviderAccount};
+use crate::adapters::{
+    keyring::{Keyring, KeyringError},
+    providers::ProviderAccount,
+};
 use crate::configs::credentials::MAX_KEY_BYTES;
 use rustix::fs::{SealFlags, fcntl_get_seals};
 use std::fs::File;
@@ -32,13 +35,16 @@ impl Credentials {
         endpoint: &str,
         profile: &str,
         fd: OwnedFd,
-    ) -> Result<(), AgentError> {
+    ) -> Result<bool, AgentError> {
         let token = Self::read_sealed_api_key(fd)?;
         let account = ProviderAccount::new(endpoint, profile)?;
         // Serialize the keyring's existence check and creation across clients.
         let _guard = self.provisioning.lock()?;
-        Keyring::connect()?.store(&account, token)?;
-        Ok(())
+        match Keyring::connect()?.store(&account, token) {
+            Ok(()) => Ok(true),
+            Err(KeyringError::AlreadyStored) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(super) fn change_key(
@@ -47,13 +53,16 @@ impl Credentials {
         profile: &str,
         current: OwnedFd,
         replacement: Option<OwnedFd>,
-    ) -> Result<(), AgentError> {
+    ) -> Result<bool, AgentError> {
         let current = Self::read_sealed_api_key(current)?;
         let replacement = replacement.map(Self::read_sealed_api_key).transpose()?;
         let account = ProviderAccount::new(endpoint, profile)?;
         let _guard = self.provisioning.lock()?;
-        Keyring::connect()?.change_key(&account, current, replacement)?;
-        Ok(())
+        match Keyring::connect()?.change_key(&account, current, replacement) {
+            Ok(()) => Ok(true),
+            Err(KeyringError::Missing | KeyringError::WrongKey) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn read_sealed_api_key(fd: OwnedFd) -> Result<Zeroizing<Vec<u8>>, AgentError> {

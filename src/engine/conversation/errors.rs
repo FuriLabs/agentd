@@ -10,6 +10,7 @@ pub enum ConversationError {
     TooLarge,
     Closed,
     Turn(RecordedTurnError),
+    Cancelled,
     MissingReply,
 }
 
@@ -31,6 +32,7 @@ impl fmt::Display for ConversationError {
             Self::TooLarge => f.write_str("the combined context exceeds 32 KiB"),
             Self::Closed => f.write_str("session unavailable; reopen it before retrying"),
             Self::Turn(error) => error.fmt(f),
+            Self::Cancelled => f.write_str("run cancelled"),
             Self::MissingReply => f.write_str("turn ended without a saved reply"),
         }
     }

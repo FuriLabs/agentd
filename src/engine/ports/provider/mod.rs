@@ -19,6 +19,14 @@ pub enum ProviderReplyPart {
 
 /// A model provider that completes an ordered conversation.
 pub trait Provider {
+    /// Emit provisional text when supported. Stop reading if the consumer returns false.
+    fn stream_text(
+        &mut self,
+        messages: &[Message],
+        _delta: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
+        self.complete(messages)
+    }
     /// Returns the next assistant reply in its original part order.
     fn complete(&mut self, messages: &[Message]) -> Result<Vec<ProviderReplyPart>, ProviderError>;
 
@@ -36,6 +44,14 @@ pub trait Provider {
 }
 
 impl Provider for Box<dyn Provider> {
+    fn stream_text(
+        &mut self,
+        messages: &[Message],
+        delta: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
+        self.as_mut().stream_text(messages, delta)
+    }
+
     fn complete(&mut self, messages: &[Message]) -> Result<Vec<ProviderReplyPart>, ProviderError> {
         self.as_mut().complete(messages)
     }

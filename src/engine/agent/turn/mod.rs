@@ -11,10 +11,14 @@ use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart}
 use crate::engine::ports::tools::ToolExecutor;
 use crate::engine::runs::RunOutcome;
 
+/// Called once after the first reply, before accepting it or executing a tool.
+pub(crate) type TakeAmendment = Box<dyn FnOnce() -> Option<String> + Send>;
+
 /// One provider exchange with an optional, single-use tool executor.
 pub struct Turn<'a> {
     provider: &'a mut dyn Provider,
     tool: Option<(ToolCallId, &'a mut dyn ToolExecutor)>,
+    pub(crate) take_amendment: Option<TakeAmendment>,
 }
 
 impl<'a> Turn<'a> {
@@ -23,6 +27,7 @@ impl<'a> Turn<'a> {
         Self {
             provider,
             tool: None,
+            take_amendment: None,
         }
     }
 
@@ -50,12 +55,26 @@ impl<'a> Turn<'a> {
         let mut messages = prior.to_vec();
         messages.push(prompt);
         let call_id = self.tool.as_ref().map(|(id, _)| *id);
-        let mut parts = self.reply(&messages, call_id)?;
+        let reply = self.reply(&messages, call_id);
+        if cancelled() {
+            return Ok(RunOutcome::Cancelled);
+        }
+        let parts = reply?;
+        let amendment = self
+            .take_amendment
+            .take()
+            .and_then(|read_pending| read_pending());
         let request = parts.iter().find_map(|part| match part {
             AssistantPart::ToolRequest(request) => Some(request),
             AssistantPart::Text(_) => None,
         });
-        if let (Some((_, executor)), Some(request)) = (self.tool.take(), request) {
+        let executor = self.tool.take();
+        if let Some(text) = amendment {
+            // Supersede the draft or proposed tool call before executing it.
+            let steering = Message::User(vec![UserPart::Text(text)]);
+            record(HistoryStage::Prompt, steering.clone()).map_err(TurnError::Record)?;
+            messages.push(steering);
+        } else if let (Some((_, executor)), Some(request)) = (executor, request) {
             record(HistoryStage::ToolRequest, Message::Assistant(parts.clone()))
                 .map_err(TurnError::Record)?;
             if cancelled() {
@@ -64,13 +83,24 @@ impl<'a> Turn<'a> {
             let result =
                 Message::ToolResult(ToolResult::new(request.id(), executor.execute(request)));
             record(HistoryStage::ToolResult, result.clone()).map_err(TurnError::Record)?;
-            if cancelled() {
-                return Ok(RunOutcome::Cancelled);
-            }
             messages.extend([Message::Assistant(parts), result]);
-            parts = self.reply(&messages, None)?;
+        } else {
+            return Self::record_reply(parts, record);
         }
+        if cancelled() {
+            return Ok(RunOutcome::Cancelled);
+        }
+        let reply = self.reply(&messages, None);
+        if cancelled() {
+            return Ok(RunOutcome::Cancelled);
+        }
+        Self::record_reply(reply?, record)
+    }
 
+    fn record_reply<E>(
+        parts: Vec<AssistantPart>,
+        mut record: impl FnMut(HistoryStage, Message) -> Result<(), E>,
+    ) -> Result<RunOutcome, TurnError<E>> {
         if !parts
             .iter()
             .any(|part| matches!(part, AssistantPart::Text(text) if !text.is_empty()))

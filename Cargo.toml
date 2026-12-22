@@ -23,6 +23,6 @@ secrecy = "0.10.3"
 secret-service = { version = "6.0.0", default-features = false, features = ["rt-tokio", "crypto-rust"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.55.0", features = ["rt-multi-thread"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "time"] }
 zbus = { version = "6.8.0", default-features = false, features = ["tokio", "proxy", "service"] }
 zeroize = "1.9.2"

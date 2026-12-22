@@ -55,20 +55,31 @@ impl ChatClient {
         request: &impl Serialize,
         authorization: Option<HeaderValue>,
     ) -> Result<T, ProviderError> {
+        Self::read_json_response(self.post(endpoint, request, authorization)?)
+    }
+
+    pub(super) fn post(
+        &self,
+        endpoint: impl IntoUrl,
+        request: &impl Serialize,
+        authorization: Option<HeaderValue>,
+    ) -> Result<Response, ProviderError> {
         let mut post = self.client.post(endpoint).json(request);
         if let Some(authorization) = authorization {
             post = post.header(AUTHORIZATION, authorization);
         }
         let response = post.send()?;
-        Self::read_json_response(response)
-    }
-
-    fn read_json_response<T: DeserializeOwned>(response: Response) -> Result<T, ProviderError> {
         let status = response.status();
         if !status.is_success() {
             return Err(ProviderError::HttpStatus(status.as_u16()));
         }
 
+        Ok(response)
+    }
+
+    pub(super) fn read_json_response<T: DeserializeOwned>(
+        response: Response,
+    ) -> Result<T, ProviderError> {
         let mut body = Vec::new();
         // Read one extra byte to distinguish a full response from an oversized one.
         response

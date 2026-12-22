@@ -30,6 +30,7 @@ fn input(prompt: &str) -> TurnInput {
         share_history: true,
         context: vec![],
         tools: None,
+        take_amendment: None,
     }
 }
 

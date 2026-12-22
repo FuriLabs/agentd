@@ -99,7 +99,7 @@ impl<T> From<std::sync::PoisonError<T>> for AgentError {
 impl From<AgentError> for fdo::Error {
     fn from(error: AgentError) -> Self {
         let message = error.to_string();
-        ErrorReport::log("Agent1", &message, &error);
+        ErrorReport::log("Agentd", &message, &error);
         match error {
             AgentError::InvalidCredential
             | AgentError::InvalidWorkspace(_)

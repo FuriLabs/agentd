@@ -2,10 +2,12 @@
 pub const LOG_DOMAIN: &str = "agentd";
 
 pub mod dbus {
-    pub const SERVICE: &str = "io.furios.Agent";
-    pub const PATH: &str = "/io/furios/Agent";
-    #[cfg(test)]
-    pub const INTERFACE: &str = "io.furios.Agent1";
+    pub const SERVICE: &str = "io.furios.Agentd";
+    pub const PATH: &str = "/io/furios/Agentd";
+    pub const PROVIDER_PATH: &str = "/io/furios/Agentd/Provider";
+    pub const TOOL_PATH: &str = "/io/furios/Agentd/Tool";
+    pub const CHAT_INTERFACE: &str = "io.furios.Agentd.Chat";
+    pub const EVENT_QUEUE: usize = 32;
     pub const MAX_SESSIONS: usize = 16;
 }
 
@@ -54,6 +56,7 @@ pub mod provider {
 
 pub mod credentials {
     pub const MAX_KEY_BYTES: usize = 4096;
+    // Stable keyring identity, independent of the D-Bus service name.
     pub const APPLICATION: &str = "io.furios.Agent";
     pub const CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 }

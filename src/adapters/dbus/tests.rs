@@ -1,4 +1,4 @@
-//! Exercise Agent1 on a private bus with a local HTTP provider.
+//! Exercise agentd on a private bus with a local HTTP provider.
 
 use serde_json::json;
 use std::fs::File;
@@ -6,16 +6,254 @@ use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
 
-use zbus::{Fd, Proxy, connection::Builder, fdo};
+use futures_util::StreamExt;
+use zbus::{Fd, OwnedObjectPath, Proxy, connection::Builder, fdo};
 
 use crate::adapters::dbus::Agent;
 use crate::adapters::providers::openai_compatible::OpenAiCompatibleProvider;
 use crate::tests::{chat_server, workspace::TestWorkspace};
 
-use crate::configs::dbus::{INTERFACE, PATH, SERVICE};
+use crate::configs::dbus::{PATH, SERVICE};
 const SESSION: &str = "8";
 
 struct Bus(Child);
+
+#[test]
+fn a_truncated_stream_fails_without_saving_a_partial_reply() {
+    with_agent(async |client| {
+        client.open(None).await;
+        let (port, server) = chat_server::serve_chat(
+            "/chat",
+            None,
+            "200 OK",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+        );
+        let chat = client.chat_with_provider(port).await;
+        let mut failed = chat.receive_signal("RunFailed").await.unwrap();
+        let run: String = chat
+            .call("Ask", &("hello", false, Vec::<(&str, &str, &str)>::new()))
+            .await
+            .unwrap();
+        let signal = failed.next().await.unwrap();
+        let (id, reason) = signal.body().deserialize::<(String, String)>().unwrap();
+        assert_eq!(id, run);
+        assert!(!reason.contains("partial"));
+        assert!(
+            chat.call::<_, _, String>("GetResult", &(id,))
+                .await
+                .is_err()
+        );
+        assert!(
+            !String::from_utf8(client.export().await.unwrap())
+                .unwrap()
+                .contains("partial")
+        );
+        server.join().unwrap();
+    });
+}
+
+#[test]
+fn an_amendment_supersedes_the_draft_and_survives_reopen() {
+    with_agent(async |client| {
+        let storage = TestWorkspace::new();
+        client.open(Some(&storage)).await;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let chat = client
+            .chat_with_provider(listener.local_addr().unwrap().port())
+            .await;
+        let mut done = chat.receive_signal("RunCompleted").await.unwrap();
+        let run: String = chat
+            .call("Ask", &("Draft", false, Vec::<(&str, &str, &str)>::new()))
+            .await
+            .unwrap();
+        assert!(
+            chat.call::<_, _, bool>("AmendPrompt", &("In French",))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !chat
+                .call::<_, _, bool>("AmendPrompt", &("In Spanish",))
+                .await
+                .unwrap()
+        );
+        let server = std::thread::spawn(move || {
+            ["First draft", "Bonjour"].map(|content| {
+                let (mut socket, _) = listener.accept().unwrap();
+                let body = json!({"choices":[{"message":{"role":"assistant","content":content}}]});
+                chat_server::respond(&mut socket, "/chat", None, "200 OK", &body.to_string())
+            })
+        });
+        assert_eq!(Client::answer(&chat, &run, &mut done).await, "Bonjour");
+        let [_, second] = server.join().unwrap();
+        assert_eq!(second["messages"][1]["content"], "In French");
+        client.close().await;
+        client.open(Some(&storage)).await;
+        let messages = client.draft(true, &[]).await;
+        assert!(messages.contains("In French"));
+        assert!(messages.contains("Bonjour"));
+        assert!(!messages.contains("First draft"));
+    });
+}
+
+#[test]
+fn streaming_reports_progress_and_the_final_reply_to_the_owner() {
+    with_agent(async |client| {
+        client.open(None).await;
+        let (port, server) = chat_server::serve_chat(
+            "/chat",
+            None,
+            "200 OK",
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"!\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        let chat = client.chat_with_provider(port).await;
+        let mut deltas = chat.receive_signal("MessageDelta").await.unwrap();
+        let mut done = chat.receive_signal("RunCompleted").await.unwrap();
+        let run: String = chat
+            .call("Ask", &("hello", false, Vec::<(&str, &str, &str)>::new()))
+            .await
+            .unwrap();
+        for expected in ["Hi", "!"] {
+            let signal = deltas.next().await.unwrap();
+            assert_eq!(
+                signal.header().destination().unwrap().as_str(),
+                chat.connection().unique_name().unwrap().as_str()
+            );
+            assert_eq!(
+                signal.body().deserialize::<(String, String)>().unwrap(),
+                (run.clone(), expected.to_owned())
+            );
+        }
+        assert_eq!(Client::answer(&chat, &run, &mut done).await, "Hi!");
+        assert_eq!(server.join().unwrap()["stream"], true);
+        assert_eq!(
+            client
+                .chat()
+                .await
+                .get_property::<String>("RunStatus")
+                .await
+                .unwrap(),
+            "completed"
+        );
+    });
+}
+
+#[test]
+fn cancel_is_available_while_the_provider_is_blocked() {
+    with_agent(async |client| {
+        client.open(None).await;
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let chat = client
+            .chat_with_provider(server.local_addr().unwrap().port())
+            .await;
+        let mut cancelled = chat.receive_signal("RunCancelled").await.unwrap();
+        let run: String = chat
+            .call("Ask", &("hello", false, Vec::<(&str, &str, &str)>::new()))
+            .await
+            .unwrap();
+        let socket = tokio::task::spawn_blocking(move || server.accept().unwrap().0)
+            .await
+            .unwrap();
+        assert!(
+            client
+                .chat()
+                .await
+                .get_property::<bool>("InUse")
+                .await
+                .unwrap()
+        );
+        assert!(chat.set_property("AgentModel", "other").await.is_err());
+        assert!(chat.call::<_, _, bool>("Cancel", &()).await.unwrap());
+        drop(socket);
+        assert_eq!(
+            cancelled
+                .next()
+                .await
+                .unwrap()
+                .body()
+                .deserialize::<String>()
+                .unwrap(),
+            run
+        );
+        assert!(!chat.call::<_, _, bool>("Cancel", &()).await.unwrap());
+    });
+}
+
+#[test]
+fn only_the_owner_can_list_or_configure_a_chat() {
+    with_agent(async |client| {
+        let path: OwnedObjectPath = client
+            .proxy
+            .call("CreateChat", &(Vec::<Fd>::new(),))
+            .await
+            .unwrap();
+        let other = Client::connect(&client.address).await;
+        let chats: Vec<OwnedObjectPath> = other.proxy.call("ListChats", &()).await.unwrap();
+        assert!(chats.is_empty());
+        let owned: Vec<OwnedObjectPath> = client.proxy.call("ListChats", &()).await.unwrap();
+        assert_eq!(owned.as_slice(), std::slice::from_ref(&path));
+        let chat = other.chat_at(&path).await;
+        assert!(chat.get_property::<String>("AgentModel").await.is_err());
+        assert!(chat.set_property("AgentModel", "wrong").await.is_err());
+        let owner = client.chat_at(&path).await;
+        let properties = Proxy::new(
+            owner.connection(),
+            SERVICE,
+            path.as_str(),
+            "org.freedesktop.DBus.Properties",
+        )
+        .await
+        .unwrap();
+        let mut changed = properties
+            .receive_signal("PropertiesChanged")
+            .await
+            .unwrap();
+        assert_eq!(
+            owner.get_property::<String>("AgentModel").await.unwrap(),
+            ""
+        );
+        assert!(!owner.get_property::<bool>("InUse").await.unwrap());
+        assert_eq!(
+            owner.get_property::<String>("RunStatus").await.unwrap(),
+            "idle"
+        );
+        owner
+            .set_property("AgentModel", "private-model")
+            .await
+            .unwrap();
+        let signal = changed.next().await.unwrap();
+        assert_eq!(
+            signal.header().destination().unwrap().as_str(),
+            owner.connection().unique_name().unwrap().as_str()
+        );
+        assert!(
+            other
+                .proxy
+                .call::<_, _, bool>("CloseChat", &(&path,))
+                .await
+                .is_err()
+        );
+        let unauthorized = Proxy::new(
+            other.proxy.connection(),
+            SERVICE,
+            path.as_str(),
+            "org.freedesktop.DBus.Properties",
+        )
+        .await
+        .unwrap();
+        let values = unauthorized
+            .call::<_, _, std::collections::HashMap<String, zbus::OwnedVariant>>(
+                "GetAll",
+                &("io.furios.Agentd.Chat",),
+            )
+            .await;
+        assert!(values.is_err() || values.unwrap().is_empty());
+    });
+}
 
 fn dbus_error(error: zbus::Error) -> fdo::Error {
     let zbus::Error::FDO(error) = error else {
@@ -30,10 +268,11 @@ fn invalid_workspace_reports_the_grant_that_failed() {
         client.open(None).await;
         let file = File::open("/dev/null").unwrap();
         let error = client
-            .proxy
+            .chat()
+            .await
             .call::<_, _, String>(
-                "SendWithReadOnlyWorkspace",
-                &(SESSION, "model", "Read notes", false, Fd::from(&file)),
+                "AskWithReadOnlyWorkspace",
+                &("Read notes", false, Fd::from(&file)),
             )
             .await
             .unwrap_err();
@@ -59,20 +298,16 @@ fn read_only_grant_lasts_one_turn_and_replays_the_answer() {
                 json!({"choices":[{"message":{"role":"assistant","content":"FERN-123"}}]}),
             ],
         );
-        let answer: String = client
-            .proxy
+        let chat = client.chat_with_provider(port).await;
+        let mut done = chat.receive_signal("RunCompleted").await.unwrap();
+        let run: String = chat
             .call(
-                "SendWithReadOnlyWorkspace",
-                &(
-                    SESSION,
-                    port.to_string(),
-                    "Read notes.txt",
-                    false,
-                    Fd::from(&dir),
-                ),
+                "AskWithReadOnlyWorkspace",
+                &("Read notes.txt", false, Fd::from(&dir)),
             )
             .await
             .unwrap();
+        let answer = Client::answer(&chat, &run, &mut done).await;
         assert_eq!(answer, "FERN-123");
         let requests = server.join().unwrap();
         assert!(!requests[0].to_string().contains("FERN-123"));
@@ -94,8 +329,9 @@ fn storing_a_credential_rejects_unsealed_input_before_keyring_access() {
     with_agent(async |client| {
         let file = File::open("/dev/null").unwrap();
         let error = client
-            .proxy
-            .call::<_, _, ()>(
+            .provider()
+            .await
+            .call::<_, _, bool>(
                 "StoreCredential",
                 &("https://example.org/chat", "default", Fd::from(&file)),
             )
@@ -135,13 +371,17 @@ fn with_agent(test: impl AsyncFnOnce(Client)) {
         .build()
         .unwrap()
         .block_on(async {
-            let _service = Builder::address(address.as_str())
-                .serve_at(PATH, agent)
-                .name(SERVICE)
+            let _service = agent
+                .register_interfaces(Builder::address(address.as_str()))
                 .build()
                 .await
                 .unwrap();
-            test(Client::connect(&address).await).await;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                test(Client::connect(&address).await),
+            )
+            .await
+            .unwrap();
         });
 }
 
@@ -157,42 +397,95 @@ fn provider() -> (u16, JoinHandle<serde_json::Value>) {
 struct Client {
     address: String,
     proxy: Proxy<'static>,
+    path: std::cell::RefCell<Option<OwnedObjectPath>>,
 }
 
 impl Client {
     async fn connect(address: &str) -> Self {
         let connection = Builder::address(address).build().await.unwrap();
-        let proxy = Proxy::new_owned(connection, SERVICE, PATH, INTERFACE)
+        let proxy = Proxy::new_owned(connection, SERVICE, PATH, SERVICE)
             .await
             .unwrap();
         Self {
             address: address.to_owned(),
             proxy,
+            path: Default::default(),
         }
     }
 
     async fn open(&self, workspace: Option<&TestWorkspace>) {
         let directory = workspace.map(|workspace| File::open(&workspace.0).unwrap());
         let grants: Vec<_> = directory.iter().map(Fd::from).collect();
-        self.proxy
-            .call::<_, _, ()>("OpenSession", &(SESSION, grants))
+        let path = self
+            .proxy
+            .call::<_, _, OwnedObjectPath>("OpenChat", &(SESSION, grants))
             .await
             .unwrap();
+        self.path.replace(Some(path));
+    }
+
+    async fn chat_at(&self, path: &OwnedObjectPath) -> Proxy<'static> {
+        Proxy::new_owned(
+            self.proxy.connection().clone(),
+            SERVICE,
+            path.clone(),
+            "io.furios.Agentd.Chat",
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn provider(&self) -> Proxy<'static> {
+        Proxy::new_owned(
+            self.proxy.connection().clone(),
+            SERVICE,
+            "/io/furios/Agentd/Provider",
+            "io.furios.Agentd.Provider",
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn chat(&self) -> Proxy<'static> {
+        let path = self.path.borrow().clone().unwrap();
+        self.chat_at(&path).await
+    }
+
+    // The test connector uses AgentModel to select the local provider's port.
+    async fn chat_with_provider(&self, port: u16) -> Proxy<'static> {
+        let chat = self.chat().await;
+        chat.set_property("AgentModel", port.to_string().as_str())
+            .await
+            .unwrap();
+        chat
+    }
+
+    async fn answer(
+        chat: &Proxy<'_>,
+        run: &str,
+        done: &mut zbus::proxy::SignalStream<'_>,
+    ) -> String {
+        let signal = done.next().await.unwrap();
+        assert_eq!(signal.body().deserialize::<String>().unwrap(), run);
+        chat.call("GetResult", &(run,)).await.unwrap()
     }
 
     async fn close(&self) {
-        self.proxy
-            .call::<_, _, ()>("CloseSession", &SESSION)
-            .await
-            .unwrap();
+        let path = self.path.take().unwrap();
+        assert!(
+            self.proxy
+                .call::<_, _, bool>("CloseChat", &(path,))
+                .await
+                .unwrap()
+        );
     }
 
     async fn export(&self) -> zbus::Result<Vec<u8>> {
-        self.proxy.call("ExportSession", &SESSION).await
+        self.chat().await.call("Export", &()).await
     }
 
-    async fn import(&self, bytes: &[u8]) -> zbus::Result<()> {
-        self.proxy.call("ImportSession", &(SESSION, bytes)).await
+    async fn import(&self, bytes: &[u8]) -> zbus::Result<bool> {
+        self.chat().await.call("Import", &(bytes,)).await
     }
 
     async fn send(
@@ -201,9 +494,10 @@ impl Client {
         share: bool,
         fields: &[(&str, &str, &str)],
     ) -> zbus::Result<String> {
-        self.proxy
-            .call("Send", &(SESSION, port.to_string(), "Draft", share, fields))
-            .await
+        let chat = self.chat_with_provider(port).await;
+        let mut done = chat.receive_signal("RunCompleted").await?;
+        let run: String = chat.call("Ask", &("Draft", share, fields)).await?;
+        Ok(Self::answer(&chat, &run, &mut done).await)
     }
 
     async fn assert_consent_required(&self) {
@@ -232,17 +526,17 @@ fn compacted_history_survives_reopen_without_copying_private_fields() {
         let original = client.export().await.unwrap();
         assert!(
             client
-                .proxy
-                .call::<_, _, ()>("CompactSession", &("8", "0", false))
+                .chat()
+                .await
+                .call::<_, _, String>("Compact", &(false,))
                 .await
                 .is_err()
         );
         let (port, server) = provider();
-        client
-            .proxy
-            .call::<_, _, ()>("CompactSession", &("8", port.to_string(), true))
-            .await
-            .unwrap();
+        let chat = client.chat_with_provider(port).await;
+        let mut done = chat.receive_signal("RunCompleted").await.unwrap();
+        let run: String = chat.call("Compact", &(true,)).await.unwrap();
+        Client::answer(&chat, &run, &mut done).await;
         let request = server.join().unwrap()["messages"].to_string();
         assert!(request.contains("Draft"));
         assert!(!request.contains("private-data"));
@@ -264,7 +558,7 @@ fn storage_backtraces_stay_in_the_daemon() {
         let grants = vec![Fd::from(&file)];
         let error = client
             .proxy
-            .call::<_, _, ()>("OpenSession", &("42", grants))
+            .call::<_, _, OwnedObjectPath>("OpenChat", &("42", grants))
             .await
             .unwrap_err();
         let fdo::Error::Failed(message) = dbus_error(error) else {
@@ -281,12 +575,11 @@ fn another_connection_cannot_redirect_a_session() {
     with_agent(async |client| {
         client.open(None).await;
         let other = Client::connect(&client.address).await;
+        other.path.replace(client.path.borrow().clone());
         let error = other
-            .proxy
-            .call::<_, _, ()>(
-                "SwitchProvider",
-                &(SESSION, "https://example.org/chat", "work"),
-            )
+            .chat()
+            .await
+            .call::<_, _, bool>("SwitchProvider", &("https://example.org/chat", "work"))
             .await
             .unwrap_err();
         assert!(matches!(dbus_error(error), fdo::Error::AccessDenied(_)));
@@ -299,6 +592,7 @@ fn only_the_opening_connection_can_export_a_session() {
     with_agent(async |client| {
         client.open(None).await;
         let other = Client::connect(&client.address).await;
+        other.path.replace(client.path.borrow().clone());
         let error = other.export().await.unwrap_err();
         assert!(matches!(dbus_error(error), fdo::Error::AccessDenied(_)));
         assert!(client.export().await.unwrap().is_empty());
@@ -398,7 +692,7 @@ fn open_session_rejects_signed_session_ids() {
         let request = ("+8", Vec::<Fd>::new());
         let error = client
             .proxy
-            .call::<_, _, ()>("OpenSession", &request)
+            .call::<_, _, OwnedObjectPath>("OpenChat", &request)
             .await
             .unwrap_err();
         assert!(matches!(dbus_error(error), fdo::Error::InvalidArgs(_)));

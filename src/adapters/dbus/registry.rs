@@ -1,188 +1,150 @@
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, TryLockError};
-
+use super::{Agent, AgentError, chat::Chat};
+use crate::{
+    adapters::{logging::ErrorReport, storage::Transcript},
+    configs::dbus::{MAX_SESSIONS, PATH},
+    core::runs::SessionId,
+};
 use futures_util::StreamExt;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use tokio::task::JoinHandle;
-use zbus::fdo::{DBusProxy, NameOwnerChangedStream};
-use zbus::message::Header;
-use zbus::names::OwnedUniqueName;
-use zbus::{Connection, OwnedFd};
-
-use super::AgentError;
-use crate::adapters::logging::ErrorReport;
-use crate::adapters::providers::ProviderAccount;
-use crate::adapters::storage::Transcript;
-
-use crate::core::runs::SessionId;
-use crate::engine::conversation::Conversation;
+use zbus::{
+    Connection, OwnedFd, OwnedObjectPath,
+    fdo::{self, DBusProxy},
+    message::Header,
+    names::OwnedUniqueName,
+};
 
 #[derive(Default)]
-pub(super) struct SessionRegistry {
-    entries: Mutex<HashMap<SessionId, Registration>>,
-}
-
-/// An open conversation and its connection-local provider choice.
-/// Only the transcript survives closing and reopening the session.
-pub(super) struct SessionState {
-    pub(super) conversation: Conversation<Transcript>,
-    pub(super) account: Option<ProviderAccount>,
+pub(super) struct ChatRegistry {
+    next_chat_number: AtomicU64,
+    entries: Mutex<HashMap<OwnedObjectPath, Registration>>,
 }
 
 struct Registration {
-    owner: OwnedUniqueName,
-    state: Arc<Mutex<SessionState>>,
-    disconnect: JoinHandle<()>,
+    chat: Chat,
+    disconnect_watcher: JoinHandle<()>,
 }
 
-impl Drop for Registration {
-    fn drop(&mut self) {
-        self.disconnect.abort();
-    }
-}
-
-impl SessionRegistry {
-    pub(super) async fn open(
-        self: &Arc<Self>,
+impl Agent {
+    pub(super) async fn register_chat(
+        &self,
         id: SessionId,
         mut directories: Vec<OwnedFd>,
         header: &Header<'_>,
         connection: &Connection,
-    ) -> zbus::fdo::Result<()> {
+    ) -> fdo::Result<OwnedObjectPath> {
         if directories.len() > 1 {
             return Err(AgentError::InvalidDirectory.into());
         }
-        let caller = header.sender().ok_or(AgentError::MissingCaller)?;
-        let owner: OwnedUniqueName = caller.to_owned().into();
-        let lost = Self::watch_owner(connection, &owner).await?;
+        let sender = header.sender().ok_or(AgentError::MissingCaller)?;
+        let owner: OwnedUniqueName = sender.to_owned().into();
+        let bus = DBusProxy::new(connection).await?;
+        // Subscribe first so a disconnect during setup cannot go unnoticed.
+        let mut owner_disconnected = bus
+            .receive_name_owner_changed_with_args(&[(0, owner.as_str()), (2, "")])
+            .await?;
+        if !bus.name_has_owner(owner.inner().clone().into()).await? {
+            return Err(AgentError::MissingCaller.into());
+        }
+
         let directory = directories.pop().map(Into::into);
         let conversation = tokio::task::spawn_blocking(move || Transcript::open(id, directory))
             .await
             .map_err(AgentError::from)?
             .map_err(AgentError::Storage)?;
-        self.register(id, owner, conversation, lost)
-    }
+        let path = self.registry.new_chat_path()?;
+        let chat = Chat::new(self, owner, conversation);
+        let server = connection.object_server().clone();
+        server.at(path.clone(), chat.clone()).await?;
+        let registry = Arc::downgrade(&self.registry);
+        let watched_path = path.clone();
+        let watch_owner = async move {
+            owner_disconnected.next().await;
+            let Some(registry) = registry.upgrade() else {
+                return;
+            };
+            if let Err(error) = registry.disconnect(&watched_path) {
+                ErrorReport::log("disconnect", "could not close chat", &error);
+            }
+            if let Err(error) = server.remove::<Chat, _>(watched_path).await {
+                ErrorReport::log("disconnect", "could not remove chat object", &error);
+            }
+        };
 
-    async fn watch_owner(
-        connection: &Connection,
-        caller: &OwnedUniqueName,
-    ) -> zbus::fdo::Result<NameOwnerChangedStream> {
-        let proxy = DBusProxy::new(connection).await.inspect_err(|_| {
-            ErrorReport::log_here("OpenSession", "could not connect to the bus proxy");
-        })?;
-        let lost = proxy
-            .receive_name_owner_changed_with_args(&[(0, caller.as_str()), (2, "")])
-            .await
-            .inspect_err(|_| {
-                ErrorReport::log_here("OpenSession", "could not monitor the caller");
-            })?;
-        if !proxy
-            .name_has_owner(caller.inner().clone().into())
-            .await
-            .inspect_err(|_| {
-                ErrorReport::log_here("OpenSession", "could not verify the caller");
-            })?
-        {
-            return Err(AgentError::MissingCaller.into());
+        if let Err(error) = self.registry.register(path.clone(), chat, watch_owner) {
+            connection.object_server().remove::<Chat, _>(path).await?;
+            return Err(error.into());
         }
-        Ok(lost)
+        Ok(path)
+    }
+}
+
+impl ChatRegistry {
+    // Reopening the same transcript must give it a fresh D-Bus path.
+    fn new_chat_path(&self) -> fdo::Result<OwnedObjectPath> {
+        let number = self.next_chat_number.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(OwnedObjectPath::try_from(format!(
+            "{PATH}/Chat/chat{number}"
+        ))?)
     }
 
     fn register(
-        self: &Arc<Self>,
-        id: SessionId,
-        owner: OwnedUniqueName,
-        conversation: Conversation<Transcript>,
-        lost: NameOwnerChangedStream,
-    ) -> zbus::fdo::Result<()> {
-        let mut entries = self.entries.lock().map_err(AgentError::from)?;
-        if entries.len() >= crate::configs::dbus::MAX_SESSIONS || entries.contains_key(&id) {
-            return Err(AgentError::Busy.into());
+        &self,
+        path: OwnedObjectPath,
+        chat: Chat,
+        watch_owner: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), AgentError> {
+        let mut entries = self.entries.lock()?;
+        if entries.len() >= MAX_SESSIONS || entries.values().any(|entry| entry.chat.id == chat.id) {
+            return Err(AgentError::Busy);
         }
-        let state = Arc::new(Mutex::new(SessionState {
-            conversation,
-            account: None,
-        }));
-        let disconnect = self.remove_on_disconnect(id, &state, lost);
+        chat.activate()?;
         entries.insert(
-            id,
+            path,
             Registration {
-                owner,
-                state,
-                disconnect,
+                chat,
+                disconnect_watcher: tokio::spawn(watch_owner),
             },
         );
         Ok(())
     }
 
-    fn remove_on_disconnect(
-        self: &Arc<Self>,
-        id: SessionId,
-        state: &Arc<Mutex<SessionState>>,
-        mut lost: NameOwnerChangedStream,
-    ) -> JoinHandle<()> {
-        let registry = Arc::downgrade(self);
-        let original = Arc::downgrade(state);
-        tokio::spawn(async move {
-            lost.next().await;
-            let Some(registry) = registry.upgrade() else {
-                return;
-            };
-            let Ok(mut entries) = registry.entries.lock() else {
-                ErrorReport::log_here("disconnect", "could not access session state");
-                return;
-            };
-            // The caller may have closed and reopened the same ID before this ran.
-            if entries
-                .get(&id)
-                .is_some_and(|entry| original.ptr_eq(&Arc::downgrade(&entry.state)))
-            {
-                entries.remove(&id);
-            }
-        })
-    }
-
-    pub(super) async fn access<T: Send + 'static>(
-        &self,
-        id: SessionId,
-        header: &Header<'_>,
-        work: impl FnOnce(&mut SessionState) -> Result<T, AgentError> + Send + 'static,
-    ) -> zbus::fdo::Result<T> {
-        let state = {
-            let entries = self.entries.lock().map_err(AgentError::from)?;
-            Arc::clone(&Self::owned(&entries, id, header)?.state)
-        };
-        tokio::task::spawn_blocking(move || {
-            let mut guard = state.try_lock().map_err(|error| match error {
-                TryLockError::WouldBlock => AgentError::Busy,
-                TryLockError::Poisoned(error) => error.into(),
-            })?;
-            work(&mut guard)
-        })
-        .await
-        .map_err(AgentError::from)?
-        .map_err(Into::into)
-    }
-
-    pub(super) fn close(&self, id: SessionId, header: &Header<'_>) -> Result<(), AgentError> {
-        let mut entries = self.entries.lock()?;
-        Self::owned(&entries, id, header)?;
-        entries.remove(&id);
+    fn disconnect(&self, path: &OwnedObjectPath) -> Result<(), AgentError> {
+        if let Some(entry) = self.entries.lock()?.remove(path) {
+            entry.chat.disconnect()?;
+        }
         Ok(())
     }
 
-    fn owned<'a>(
-        entries: &'a HashMap<SessionId, Registration>,
-        id: SessionId,
+    pub(super) fn list(&self, header: &Header<'_>) -> fdo::Result<Vec<OwnedObjectPath>> {
+        let entries = self.entries.lock().map_err(AgentError::from)?;
+        Ok(entries
+            .iter()
+            .filter(|(_, entry)| entry.chat.is_owner(header))
+            .map(|(path, _)| path.clone())
+            .collect())
+    }
+
+    pub(super) async fn close(
+        &self,
+        path: OwnedObjectPath,
         header: &Header<'_>,
-    ) -> Result<&'a Registration, AgentError> {
-        let entry = entries
-            .get(&id)
-            .filter(|entry| header.sender() == Some(&*entry.owner))
-            .ok_or(AgentError::NotOwner)?;
-        // A worker holds the only extra strong reference while a request is in flight.
-        if Arc::strong_count(&entry.state) != 1 {
-            return Err(AgentError::Busy);
+        connection: &Connection,
+    ) -> fdo::Result<bool> {
+        {
+            let mut entries = self.entries.lock().map_err(AgentError::from)?;
+            let entry = entries.get(&path).ok_or(AgentError::NotOwner)?;
+            entry.chat.close(header)?;
+            entry.disconnect_watcher.abort();
+            entries.remove(&path);
         }
-        Ok(entry)
+        connection.object_server().remove::<Chat, _>(path).await?;
+        Ok(true)
     }
 }

@@ -1,4 +1,4 @@
-//! Non-streaming chat with OpenAI-compatible Chat Completions servers.
+//! Chat Completions with optional server-sent text events.
 
 use std::net::IpAddr;
 
@@ -83,6 +83,31 @@ impl OpenAiCompatibleProvider {
 }
 
 impl Provider for OpenAiCompatibleProvider {
+    fn stream_text(
+        &mut self,
+        messages: &[Message],
+        delta: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
+        let protocol = ProviderProtocol::OpenAiCompatible;
+        let mut request = protocol.chat_request(
+            &self.model,
+            messages,
+            &[],
+            self.pending_call_id.take().as_deref(),
+        )?;
+        request["stream"] = true.into();
+        let response =
+            self.client
+                .post(self.endpoint.clone(), &request, self.authorization.clone())?;
+        if super::stream::is_event_stream(&response) {
+            let text = super::stream::read_reply(response, delta)?;
+            return Ok(vec![ProviderReplyPart::Text(text)]);
+        }
+        // Some compatible endpoints return a single JSON response even with stream=true.
+        let reply: ChatResponse = ChatClient::read_json_response(response)?;
+        Ok(reply.into_message()?.into_parts(protocol, &[])?.0)
+    }
+
     fn complete(&mut self, messages: &[Message]) -> Result<Vec<ProviderReplyPart>, ProviderError> {
         self.complete_with_tools(messages, &[])
     }

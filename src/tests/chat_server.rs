@@ -41,7 +41,7 @@ pub(crate) fn serve_tool_turn(
     (port, server)
 }
 
-fn respond(
+pub(crate) fn respond(
     mut socket: &mut TcpStream,
     path: &str,
     expected_authorization: Option<&str>,
@@ -80,9 +80,14 @@ fn respond(
     let mut request = vec![0; content_length.expect("missing content length")];
     reader.read_exact(&mut request).unwrap();
 
+    let content_type = if body.starts_with("data:") {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
     write!(
             socket,
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .unwrap();

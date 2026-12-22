@@ -104,10 +104,20 @@ impl ConversationHistory {
         Ok(())
     }
 
-    fn replayable_exchange(messages: &[Message]) -> Option<(&str, &str)> {
+    fn replayable_exchange(messages: &[Message]) -> Option<(String, &str)> {
         // Replay the final answer, never the raw workspace output or a tool grant.
-        let (user, reply) = match messages {
-            [Message::User(user), Message::Assistant(reply)] => (user, reply),
+        let (user, amendment, reply) = match messages {
+            [Message::User(user), Message::Assistant(reply)] => (user, None, reply),
+            [
+                Message::User(user),
+                Message::User(amendment),
+                Message::Assistant(reply),
+            ] => {
+                let [UserPart::Text(extra)] = amendment.as_slice() else {
+                    return None;
+                };
+                (user, Some(extra), reply)
+            }
             [
                 Message::User(user),
                 Message::Assistant(parts),
@@ -121,7 +131,7 @@ impl ConversationHistory {
                 if calls.next() != Some(result.id()) || calls.next().is_some() {
                     return None;
                 }
-                (user, reply)
+                (user, None, reply)
             }
             _ => return None,
         };
@@ -129,6 +139,10 @@ impl ConversationHistory {
             (user.as_slice(), reply.as_slice())
         else {
             return None;
+        };
+        let prompt = match amendment {
+            Some(extra) => format!("{prompt}\n{extra}"),
+            None => prompt.to_owned(),
         };
         Some((prompt, answer))
     }
@@ -140,8 +154,7 @@ impl ConversationHistory {
         };
         self.unsupported_latest = false;
         self.exchange_bytes += prompt.len() + answer.len();
-        self.exchanges
-            .push_back((prompt.to_owned(), answer.to_owned()));
+        self.exchanges.push_back((prompt, answer.to_owned()));
         // Streaming replay must stay bounded even for large pre-checkpoint transcripts.
         while self.exchanges.len() > 1
             && (self.exchange_bytes > MAX_REPLAY_BYTES || self.exchanges.len() > MAX_REPLAY_PAIRS)

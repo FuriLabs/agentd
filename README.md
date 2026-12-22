@@ -5,30 +5,24 @@ providers and keep chat history over D-Bus.
 
 ## D-Bus methods
 
-- Session bus: `io.furios.Agent`
-- Object: `/io/furios/Agent`
-- Interface: `io.furios.Agent1`
+Session bus name: `io.furios.Agentd`. Paths start at `/io/furios/Agentd`.
 
-Unchecked methods are planned. Their names may change.
+| Interface | Path | Methods |
+| --- | --- | --- |
+| `io.furios.Agentd` | Root | `CreateChat`, `OpenChat`, `ListChats`, `CloseChat` |
+| `io.furios.Agentd.Provider` | `Provider` | `ListProviders`, `PingProvider`, `HasCredential`, `StoreCredential`, `UpdateCredential`, `RemoveCredential` |
+| `io.furios.Agentd.Tool` | `Tool` | `ListTools` |
+| `io.furios.Agentd.Chat` | `Chat/chat1`, etc. | `SwitchProvider`, `Ask`, `AskWithReadOnlyWorkspace`, `AmendPrompt`, `Cancel`, `GetResult`, `GetUsageInfo`, `Compact`, `Export`, `Import` |
 
-- [x] `StoreCredential`
-- [x] `HasCredential`
-- [x] `UpdateCredential`
-- [x] `RemoveCredential`
-- [x] `ListProviders`
-- [x] `PingProvider`
-- [x] `SwitchProvider`
-- [x] `OpenSession`
-- [x] `CloseSession`
-- [x] `ExportSession`
-- [x] `ImportSession`
-- [x] `CompactSession`
-- [x] `Send`
-- [x] `SendWithReadOnlyWorkspace`
-- [ ] `Ask`
-- [ ] `GetUsageInfo`
-- [ ] `ListRuns`
-- [ ] `CancelRun`
+Keep one connection open. Use the path returned by `CreateChat` or `OpenChat`.
+Select a provider and set `AgentModel`. Subscribe to signals before calling
+`Ask` or `Compact`. Both return a run ID. Watch `RunStatus` and listen for
+`RunCompleted`, `RunFailed` or `RunCancelled`. `GetResult` keeps the latest
+result until the next run or close. `GetUsageInfo` reports context bytes.
+
+`AmendPrompt` accepts one extra instruction before the first reply is processed.
+It replaces the draft with a new answer. `MessageDelta` is provisional.
+Cancellation takes effect at a safe stopping point.
 
 ## Adding a provider key
 

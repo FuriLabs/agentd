@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use crate::core::context::ContextField;
 use crate::core::conversation::ToolCallId;
 use crate::core::runs::{RunId, RunOutcome, SessionId};
-use crate::engine::agent::turn::{RecordedTurnError, Turn, TurnRequest};
+use crate::engine::agent::turn::{RecordedTurnError, TakeAmendment, Turn, TurnRequest};
 use crate::engine::ports::history::Journal;
 use crate::engine::ports::provider::{ConnectionError, Provider};
 use crate::engine::ports::tools::ToolExecutor;
@@ -41,6 +41,7 @@ pub struct TurnInput {
     pub context: Vec<ContextField>,
     /// Exists only until this turn finishes. Never restored from history.
     pub tools: Option<Box<dyn ToolExecutor + Send>>,
+    pub(crate) take_amendment: Option<TakeAmendment>,
 }
 
 impl TurnInput {
@@ -54,6 +55,22 @@ impl TurnInput {
 }
 
 impl<S: Journal> Conversation<S> {
+    pub(crate) fn context_bytes(&self) -> usize {
+        self.history.context_bytes()
+    }
+
+    pub(crate) fn amendment_budget(&self, input: &TurnInput) -> Result<usize, ConversationError> {
+        if self.requires_reopen {
+            return Err(ConversationError::Closed);
+        }
+        Ok(self
+            .prepare(input)?
+            .remaining_bytes()
+            .saturating_sub(self.context_bytes())
+            // Replay joins the original prompt and its amendment with a newline.
+            .saturating_sub("\n".len()))
+    }
+
     pub(crate) fn session_id(&self) -> SessionId {
         self.id
     }
@@ -94,7 +111,11 @@ impl<S: Journal> Conversation<S> {
         let mut context = self.prepare(&input)?;
         let request = TurnRequest::new(self.id, run, &input.prompt);
         let outcome = request.coordinate(runs, |cancel| {
-            let mut provider = connect(&input.model)?;
+            let provider = connect(&input.model);
+            if cancel.is_requested() {
+                return Ok(RunOutcome::Cancelled);
+            }
+            let mut provider = provider?;
             if self.history.needs_compaction(context.bytes) {
                 self.summarize(run, provider.as_mut(), cancel)?;
             }
@@ -105,6 +126,7 @@ impl<S: Journal> Conversation<S> {
                 request,
                 provider.as_mut(),
                 input.tools.as_deref_mut(),
+                input.take_amendment.take(),
                 &mut context,
                 cancel,
             )
@@ -117,12 +139,14 @@ impl<S: Journal> Conversation<S> {
         request: TurnRequest<'_>,
         provider: &mut dyn Provider,
         tools: Option<&mut (dyn ToolExecutor + Send + 'static)>,
+        take_amendment: Option<TakeAmendment>,
         context: &mut PreparedContext,
         cancel: &RunCancellation<'_>,
     ) -> Result<RunOutcome, RecordedTurnError> {
         let mut prior = self.history.recent_messages(context.remaining_bytes());
         prior.extend(context.reference.take());
         let mut turn = Turn::new(provider);
+        turn.take_amendment = take_amendment;
         if let Some(executor) = tools {
             // The next admission sequence is unique across reopenings.
             let sequence = self.history.sequence.saturating_add(1);
@@ -139,7 +163,7 @@ impl<S: Journal> Conversation<S> {
 
     fn completed_reply(&self, outcome: RunOutcome) -> Result<String, ConversationError> {
         if outcome != RunOutcome::Completed {
-            return Err(ConversationError::MissingReply);
+            return Err(ConversationError::Cancelled);
         }
         self.history.ensure_supported()?;
         self.history

@@ -37,6 +37,8 @@ pub enum Tool {
 }
 
 impl Tool {
+    pub(crate) const READ_ONLY: &'static [Self] = &[Self::Read, Self::List];
+
     pub(crate) fn parse_arguments(self, args: &Map<String, Value>) -> Option<FileOperation<'_>> {
         let text = |key: &str| args.get(key)?.as_str().filter(|s| !s.contains('\0'));
         let number = |key: &str, default| match args.get(key) {
