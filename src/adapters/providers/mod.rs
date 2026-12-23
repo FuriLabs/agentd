@@ -8,6 +8,7 @@ mod chat_client;
 mod errors;
 mod stream;
 pub(crate) use account::ProviderAccount;
+pub(crate) use chat_client::ChatClient;
 pub(crate) use errors::HttpError;
 
 pub mod ollama;

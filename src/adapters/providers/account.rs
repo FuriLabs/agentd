@@ -1,6 +1,6 @@
-use super::chat_client::{ChatClient, PingInfo};
+use super::ChatClient;
 use super::{ProviderProtocol, openai_compatible::OpenAiCompatibleProvider};
-use crate::adapters::keyring::{Keyring, KeyringError};
+use crate::adapters::keyring::Keyring;
 use crate::configs::provider;
 use crate::engine::ports::provider::{ConnectionError, Provider};
 
@@ -50,18 +50,15 @@ impl ProviderAccount {
         &self.profile
     }
 
-    /// Probe only an enrolled destination.
-    pub(crate) fn ping(&self) -> Result<PingInfo, ConnectionError> {
-        if !Keyring::connect()?.contains(self)? {
-            return Err(KeyringError::Missing.into());
-        }
-        Ok(ChatClient::try_new()?.ping(self.endpoint())?)
-    }
-
     /// Open credentials only after run admission.
-    pub(crate) fn connect(&self, model: &str) -> Result<Box<dyn Provider>, ConnectionError> {
+    pub(crate) fn connect(
+        &self,
+        client: ChatClient,
+        model: &str,
+    ) -> Result<Box<dyn Provider>, ConnectionError> {
         let token = Keyring::connect()?.load(self)?;
         Ok(Box::new(OpenAiCompatibleProvider::build(
+            client,
             self.endpoint.clone(),
             model.to_owned(),
             Some(token),

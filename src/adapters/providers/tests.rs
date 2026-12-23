@@ -17,8 +17,8 @@ use crate::tests::{chat_server::serve_tool_turn, history::Records, workspace::Te
 use serde_json::json;
 use std::fs::{self, File};
 
-#[test]
-fn ping_checks_the_exact_endpoint_without_sending_credentials() {
+#[tokio::test]
+async fn ping_checks_the_exact_endpoint_without_sending_credentials() {
     use super::chat_client::ChatClient;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
@@ -40,9 +40,9 @@ fn ping_checks_the_exact_endpoint_without_sending_credentials() {
         socket.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
     });
     let client = ChatClient::try_new().unwrap();
-    assert!(client.ping(&url).unwrap().reachable);
+    assert!(client.ping(&url).await.unwrap().reachable);
     server.join().unwrap();
-    assert!(!client.ping(&url).unwrap().reachable);
+    assert!(!client.ping(&url).await.unwrap().reachable);
 }
 
 #[test]
@@ -129,8 +129,8 @@ fn writable_grant_advertises_strict_schemas_and_no_deferred_tools() {
     }
 }
 
-#[test]
-fn openai_returns_the_result_with_the_original_call_id() {
+#[tokio::test]
+async fn openai_returns_the_result_with_the_original_call_id() {
     let call = json!({"id":"call_abc","type":"function","function":{"name":"read","arguments":r#"{"path":"notes"}"#}});
     let requests = read_notes(
         ProviderProtocol::OpenAiCompatible,
@@ -138,14 +138,14 @@ fn openai_returns_the_result_with_the_original_call_id() {
             json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[call]}}]}),
             json!({"choices":[{"message":{"role":"assistant","content":"Found it"}}]}),
         ],
-    );
+    ).await;
     assert_eq!(requests[0]["parallel_tool_calls"], false);
     assert_eq!(requests[1]["messages"][1]["tool_calls"][0], call);
     assert_eq!(requests[1]["messages"][2]["tool_call_id"], "call_abc");
 }
 
-#[test]
-fn ollama_returns_the_result_with_the_tool_name_and_object_arguments() {
+#[tokio::test]
+async fn ollama_returns_the_result_with_the_tool_name_and_object_arguments() {
     let call = json!({"function":{"name":"read","arguments":{"path":"notes"}}});
     let requests = read_notes(
         ProviderProtocol::Ollama,
@@ -153,7 +153,7 @@ fn ollama_returns_the_result_with_the_tool_name_and_object_arguments() {
             json!({"done":true,"message":{"role":"assistant","content":"Checking","tool_calls":[call]}}),
             json!({"done":true,"message":{"role":"assistant","content":"Found it"}}),
         ],
-    );
+    ).await;
     assert_eq!(requests[1]["messages"][1]["content"], "Checking");
     assert_eq!(
         requests[1]["messages"][1]["tool_calls"][0]["function"],
@@ -162,7 +162,7 @@ fn ollama_returns_the_result_with_the_tool_name_and_object_arguments() {
     assert_eq!(requests[1]["messages"][2]["tool_name"], "read");
 }
 
-fn read_notes(
+async fn read_notes(
     protocol: ProviderProtocol,
     replies: [serde_json::Value; 2],
 ) -> Vec<serde_json::Value> {
@@ -192,6 +192,7 @@ fn read_notes(
         .send(&RunCoordinator::default(), RunId::new(2), turn, |_| {
             Ok(provider)
         })
+        .await
         .unwrap();
     assert_eq!(reply, "Found it");
     let requests = server.join().unwrap();
@@ -209,7 +210,7 @@ fn read_notes(
     requests
 }
 
-fn assert_recorded_reply(provider: impl Provider + 'static, prompt: &str) {
+async fn assert_recorded_reply(provider: impl Provider + 'static, prompt: &str) {
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
     let mut chat = Conversation::new(session_id, Records::default(), Default::default());
@@ -218,6 +219,7 @@ fn assert_recorded_reply(provider: impl Provider + 'static, prompt: &str) {
         .send(&RunCoordinator::default(), run_id, input(prompt), |_| {
             Ok(Box::new(provider))
         })
+        .await
         .unwrap();
     assert_eq!(reply, "A short menu.");
     let records = chat.storage.0;

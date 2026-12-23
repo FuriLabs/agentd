@@ -17,20 +17,22 @@ impl Journal for Ephemeral {
     fn persistent(&self) -> bool {
         false
     }
-    fn append(&mut self, _: &HistoryRecord) -> Result<(), HistoryWriteError> {
+    async fn append(&mut self, _: &HistoryRecord) -> Result<(), HistoryWriteError> {
         Ok(())
     }
 }
 
-#[test]
-fn connection_failure_releases_admission_without_recording_a_turn() {
+#[tokio::test]
+async fn connection_failure_releases_admission_without_recording_a_turn() {
     let runs = RunCoordinator::default();
     let mut session =
         Conversation::new(SessionId::new(8), Ephemeral, ConversationHistory::default());
     for id in [1, 2] {
-        let result = session.send(&runs, RunId::new(id), input("Hello"), |_| {
-            Err(ConnectionError::NoSelection)
-        });
+        let result = session
+            .send(&runs, RunId::new(id), input("Hello"), |_| {
+                Err(ConnectionError::NoSelection)
+            })
+            .await;
         assert!(matches!(
             result,
             Err(ConversationError::Connection(ConnectionError::NoSelection))
@@ -39,19 +41,22 @@ fn connection_failure_releases_admission_without_recording_a_turn() {
     }
 }
 
-#[test]
-fn a_busy_session_is_rejected_before_credential_lookup() {
+#[tokio::test]
+async fn a_busy_session_is_rejected_before_credential_lookup() {
     let runs = RunCoordinator::default();
     let id = SessionId::new(8);
     let mut session = Conversation::new(id, Ephemeral, ConversationHistory::default());
-    runs.run_scoped(id, RunId::new(1), |_| {
-        let result = session.send(&runs, RunId::new(2), input("second"), |_| {
-            panic!("rejected request looked up credentials")
-        });
+    runs.run_scoped(id, RunId::new(1), async |_| {
+        let result = session
+            .send(&runs, RunId::new(2), input("second"), |_| {
+                panic!("rejected request looked up credentials")
+            })
+            .await;
         assert!(matches!(result, Err(ConversationError::Admission(_))));
         assert_eq!(session.history.sequence, 0);
         Ok::<_, ConversationError>(RunOutcome::Completed)
     })
+    .await
     .unwrap();
 }
 
@@ -144,11 +149,12 @@ fn ephemeral_sessions_reject_persistent_context() {
     ));
 }
 
-#[test]
-fn automatic_compaction_keeps_recent_pairs_and_separates_pending_input() {
+#[tokio::test]
+async fn automatic_compaction_keeps_recent_pairs_and_separates_pending_input() {
     struct Model(usize);
+    #[async_trait::async_trait]
     impl Provider for Model {
-        fn complete(
+        async fn complete(
             &mut self,
             messages: &[Message],
         ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
@@ -186,6 +192,7 @@ fn automatic_compaction_keeps_recent_pairs_and_separates_pending_input() {
         .send(&RunCoordinator::default(), RunId::new(3), request, |_| {
             Ok(Box::new(Model(0)))
         })
+        .await
         .unwrap();
     assert_eq!(reply, "Finished");
     assert_eq!(conversation.history.exchanges.len(), 2);
@@ -216,21 +223,25 @@ fn oversized_reply_does_not_displace_earlier_goals_from_summary_request() {
     assert!(bytes <= MAX_BYTES);
 }
 
-#[test]
-fn unacknowledged_checkpoint_blocks_followup_without_replacing_history() {
+#[tokio::test]
+async fn unacknowledged_checkpoint_blocks_followup_without_replacing_history() {
     struct FailingJournal;
     impl Journal for FailingJournal {
         fn persistent(&self) -> bool {
             true
         }
-        fn append(&mut self, record: &HistoryRecord) -> Result<(), HistoryWriteError> {
+        async fn append(&mut self, record: &HistoryRecord) -> Result<(), HistoryWriteError> {
             assert!(matches!(record.entry(), HistoryEntry::Summary { .. }));
             Err(HistoryWriteError::DurabilityUnknown)
         }
     }
     struct Model;
+    #[async_trait::async_trait]
     impl Provider for Model {
-        fn complete(&mut self, _: &[Message]) -> Result<Vec<ProviderReplyPart>, ProviderError> {
+        async fn complete(
+            &mut self,
+            _: &[Message],
+        ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
             Ok(vec![ProviderReplyPart::Text("Summary".into())])
         }
     }
@@ -238,7 +249,9 @@ fn unacknowledged_checkpoint_blocks_followup_without_replacing_history() {
     exchange(&mut history, 1, "Question", "Answer");
     let mut conversation = Conversation::new(SessionId::new(8), FailingJournal, history);
     let runs = RunCoordinator::default();
-    let result = conversation.compact(&runs, RunId::new(2), "test", true, |_| Ok(Box::new(Model)));
+    let result = conversation
+        .compact(&runs, RunId::new(2), "test", true, |_| Ok(Box::new(Model)))
+        .await;
     assert!(matches!(
         result,
         Err(ConversationError::History {
@@ -252,9 +265,11 @@ fn unacknowledged_checkpoint_blocks_followup_without_replacing_history() {
         Some(("Question", "Answer"))
     );
     assert!(matches!(
-        conversation.send(&runs, RunId::new(3), input("next"), |_| panic!(
-            "requires_reopen"
-        )),
+        conversation
+            .send(&runs, RunId::new(3), input("next"), |_| panic!(
+                "requires_reopen"
+            ))
+            .await,
         Err(ConversationError::Closed)
     ));
 }
@@ -284,18 +299,20 @@ fn a_second_checkpoint_updates_the_previous_summary_instead_of_stacking_it() {
     assert!(format!("{messages:?}").contains("revised goal"));
 }
 
-#[test]
-fn failed_compaction_leaves_completed_history_available_for_retry() {
+#[tokio::test]
+async fn failed_compaction_leaves_completed_history_available_for_retry() {
     let mut history = ConversationHistory::default();
     exchange(&mut history, 1, "Question", "Answer");
     let mut conversation = Conversation::new(SessionId::new(8), Ephemeral, history);
-    let result = conversation.compact(
-        &RunCoordinator::default(),
-        RunId::new(2),
-        "test",
-        true,
-        |_| Err(crate::engine::ports::provider::ConnectionError::NoSelection),
-    );
+    let result = conversation
+        .compact(
+            &RunCoordinator::default(),
+            RunId::new(2),
+            "test",
+            true,
+            |_| Err(crate::engine::ports::provider::ConnectionError::NoSelection),
+        )
+        .await;
     assert!(matches!(
         result,
         Err(ConversationError::Connection(ConnectionError::NoSelection))

@@ -17,21 +17,29 @@ pub enum ProviderReplyPart {
     },
 }
 
-/// A model provider that completes an ordered conversation.
-pub trait Provider {
-    /// Emit provisional text when supported. Stop reading if the consumer returns false.
-    fn stream_text(
+#[async_trait::async_trait]
+pub trait TextSink: Send {
+    async fn push(&mut self, text: String) -> Result<(), ProviderError>;
+}
+
+/// Providers are selected at runtime, so these futures must work through `dyn Provider`.
+#[async_trait::async_trait]
+pub trait Provider: Send {
+    async fn stream_text(
         &mut self,
         messages: &[Message],
-        _delta: &mut dyn FnMut(&str) -> bool,
+        _sink: &mut dyn TextSink,
     ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
-        self.complete(messages)
+        self.complete(messages).await
     }
     /// Returns the next assistant reply in its original part order.
-    fn complete(&mut self, messages: &[Message]) -> Result<Vec<ProviderReplyPart>, ProviderError>;
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+    ) -> Result<Vec<ProviderReplyPart>, ProviderError>;
 
     /// Offer only tools authorized for this request.
-    fn complete_with_tools(
+    async fn complete_with_tools(
         &mut self,
         messages: &[Message],
         tools: &[Tool],
@@ -39,28 +47,6 @@ pub trait Provider {
         if !tools.is_empty() {
             return Err(ProviderError::UnsupportedInput);
         }
-        self.complete(messages)
-    }
-}
-
-impl Provider for Box<dyn Provider> {
-    fn stream_text(
-        &mut self,
-        messages: &[Message],
-        delta: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
-        self.as_mut().stream_text(messages, delta)
-    }
-
-    fn complete(&mut self, messages: &[Message]) -> Result<Vec<ProviderReplyPart>, ProviderError> {
-        self.as_mut().complete(messages)
-    }
-
-    fn complete_with_tools(
-        &mut self,
-        messages: &[Message],
-        tools: &[Tool],
-    ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
-        self.as_mut().complete_with_tools(messages, tools)
+        self.complete(messages).await
     }
 }

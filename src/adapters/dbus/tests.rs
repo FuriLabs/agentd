@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
+use tokio::net::TcpListener;
 
 use futures_util::StreamExt;
 use zbus::{Fd, OwnedObjectPath, Proxy, connection::Builder, fdo};
@@ -143,21 +144,98 @@ fn streaming_reports_progress_and_the_final_reply_to_the_owner() {
 }
 
 #[test]
-fn cancel_is_available_while_the_provider_is_blocked() {
+fn cancel_interrupts_a_provider_waiting_for_headers() {
+    assert_cancel_interrupts_http(Stall::BeforeHeaders);
+}
+
+#[test]
+fn cancel_interrupts_a_stalled_stream() {
+    assert_cancel_interrupts_http(Stall::AfterDelta);
+}
+
+#[test]
+fn cancel_interrupts_a_non_streaming_summary() {
+    assert_cancel_interrupts_http(Stall::Summary);
+}
+
+#[derive(Clone, Copy)]
+enum Stall {
+    BeforeHeaders,
+    AfterDelta,
+    Summary,
+}
+
+impl Stall {
+    async fn start_run(self, chat: &Proxy<'_>) -> String {
+        match self {
+            Self::Summary => chat.call("Compact", &(true,)).await.unwrap(),
+            Self::BeforeHeaders | Self::AfterDelta => chat
+                .call("Ask", &("hello", false, Vec::<(&str, &str, &str)>::new()))
+                .await
+                .unwrap(),
+        }
+    }
+
+    async fn accept_request(self, server: TcpListener) -> std::net::TcpStream {
+        let (socket, _) = server.accept().await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let mut socket = socket.into_std().unwrap();
+            socket.set_nonblocking(false).unwrap();
+            let request = chat_server::read_request(&mut socket, "/chat", None);
+            let response = match self {
+                Self::BeforeHeaders => return socket,
+                Self::AfterDelta => concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"draft\"}}]}\n\n",
+                ),
+                Self::Summary => {
+                    assert_ne!(request["stream"], true);
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"
+                }
+            };
+            socket.write_all(response.as_bytes()).unwrap();
+            socket
+        }).await.unwrap()
+    }
+}
+
+async fn assert_disconnected(mut socket: std::net::TcpStream) {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        assert_eq!(
+            socket.read(&mut [0]).unwrap(),
+            0,
+            "expected client disconnect"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+fn assert_cancel_interrupts_http(stall: Stall) {
     with_agent(async |client| {
         client.open(None).await;
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        if matches!(stall, Stall::Summary) {
+            let (port, seed) = provider();
+            client.send(port, false, &[]).await.unwrap();
+            seed.join().unwrap();
+        }
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let chat = client
             .chat_with_provider(server.local_addr().unwrap().port())
             .await;
         let mut cancelled = chat.receive_signal("RunCancelled").await.unwrap();
-        let run: String = chat
-            .call("Ask", &("hello", false, Vec::<(&str, &str, &str)>::new()))
-            .await
-            .unwrap();
-        let socket = tokio::task::spawn_blocking(move || server.accept().unwrap().0)
-            .await
-            .unwrap();
+        let mut deltas = chat.receive_signal("MessageDelta").await.unwrap();
+        let run = stall.start_run(&chat).await;
+        let socket = stall.accept_request(server).await;
+        if matches!(stall, Stall::AfterDelta) {
+            let delta = deltas.next().await.unwrap();
+            assert_eq!(
+                delta.body().deserialize::<(String, String)>().unwrap(),
+                (run.clone(), "draft".into())
+            );
+        }
         assert!(
             client
                 .chat()
@@ -168,16 +246,27 @@ fn cancel_is_available_while_the_provider_is_blocked() {
         );
         assert!(chat.set_property("AgentModel", "other").await.is_err());
         assert!(chat.call::<_, _, bool>("Cancel", &()).await.unwrap());
-        drop(socket);
         assert_eq!(
-            cancelled
-                .next()
+            tokio::time::timeout(std::time::Duration::from_secs(2), cancelled.next())
                 .await
+                .expect("cancellation waited for the provider")
                 .unwrap()
                 .body()
                 .deserialize::<String>()
                 .unwrap(),
             run
+        );
+        assert_disconnected(socket).await;
+        assert!(
+            !String::from_utf8(client.export().await.unwrap())
+                .unwrap()
+                .contains("draft")
+        );
+        assert!(!chat.get_property::<bool>("InUse").await.unwrap());
+        assert!(
+            chat.call::<_, _, String>("GetResult", &(run,))
+                .await
+                .is_err()
         );
         assert!(!chat.call::<_, _, bool>("Cancel", &()).await.unwrap());
     });
@@ -359,13 +448,15 @@ fn with_agent(test: impl AsyncFnOnce(Client)) {
         .next()
         .unwrap()
         .unwrap();
-    let agent = Agent::new(|_, port| {
-        Ok(Box::new(OpenAiCompatibleProvider::try_new(
-            &format!("http://127.0.0.1:{port}/chat"),
-            "model",
+    let agent = Agent::try_new(|client, _, port| {
+        Ok(Box::new(OpenAiCompatibleProvider::build(
+            client,
+            format!("http://127.0.0.1:{port}/chat").parse().unwrap(),
+            "model".into(),
             None,
         )?))
-    });
+    })
+    .unwrap();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

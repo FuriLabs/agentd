@@ -9,12 +9,15 @@ mod run;
 mod tests;
 mod tool;
 
-use crate::adapters::{logging::TracedError, providers::ProviderAccount};
+use crate::adapters::{
+    logging::TracedError,
+    providers::{ChatClient, ProviderAccount},
+};
 use crate::configs::{
     dbus::{MAX_SESSIONS, PATH, PROVIDER_PATH, SERVICE, TOOL_PATH},
     runs::DEFAULT_MAX_ACTIVE_RUNS,
 };
-use crate::engine::ports::provider::{ConnectionError, Provider};
+use crate::engine::ports::provider::{ConnectionError, Provider, ProviderError};
 use crate::engine::runs::{RunCoordinator, SessionId};
 use crate::utils::random_u128;
 use credentials::Credentials;
@@ -24,27 +27,31 @@ use registry::ChatRegistry;
 use std::sync::Arc;
 use zbus::{Connection, OwnedFd, OwnedObjectPath, connection::Builder, fdo, message::Header};
 
-type Connect = fn(Option<&ProviderAccount>, &str) -> Result<Box<dyn Provider>, ConnectionError>;
+type Connect =
+    fn(ChatClient, Option<&ProviderAccount>, &str) -> Result<Box<dyn Provider>, ConnectionError>;
 
 pub(crate) struct Agent {
     registry: Arc<ChatRegistry>,
     credentials: Arc<Credentials>,
     runs: Arc<RunCoordinator>,
+    client: ChatClient,
     connect: Connect,
 }
 
 impl Agent {
-    pub(crate) fn new(connect: Connect) -> Self {
-        Self {
+    pub(crate) fn try_new(connect: Connect) -> Result<Self, ProviderError> {
+        Ok(Self {
+            client: ChatClient::try_new()?,
             registry: Arc::default(),
             credentials: Arc::default(),
             runs: Arc::default(),
             connect,
-        }
+        })
     }
 
     fn register_interfaces(self, builder: Builder<'_>) -> Builder<'_> {
         let accounts = provider::Accounts {
+            client: self.client.clone(),
             credentials: self.credentials.clone(),
         };
         builder

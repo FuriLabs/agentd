@@ -9,6 +9,45 @@ use super::{
     RunEventKind, RunId, RunOutcome, RunStatus, RunWorker, SessionId,
 };
 
+type ScopedError = RunError<(), ()>;
+
+#[tokio::test]
+async fn dropping_pending_work_releases_the_session_and_slot() {
+    let runs = RunCoordinator::new(NonZeroUsize::MIN);
+    let session = SessionId::new(1);
+    let run = RunId::new(1);
+    tokio::select! {
+        biased;
+        _ = runs.run_scoped::<ScopedError>(session, run, async |_| {
+            assert_eq!(runs.status(run).unwrap(), Some(RunStatus::Working));
+            std::future::pending().await
+        }) => panic!("work should still be pending"),
+        _ = std::future::ready(()) => {}
+    }
+    runs.run_scoped::<ScopedError>(session, RunId::new(2), async |_| Ok(RunOutcome::Completed))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_panicking_task_releases_its_reservation() {
+    let runs = Arc::new(RunCoordinator::default());
+    let worker = Arc::clone(&runs);
+    let task = tokio::spawn(async move {
+        worker
+            .run_scoped::<ScopedError>(SessionId::new(1), RunId::new(1), async |_| {
+                panic!("worker failed")
+            })
+            .await
+    });
+    assert!(task.await.unwrap_err().is_panic());
+    runs.run_scoped::<ScopedError>(SessionId::new(1), RunId::new(1), async |_| {
+        Ok(RunOutcome::Completed)
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn a_second_run_for_the_same_session_is_busy() {
     let mut admission = RunAdmission::default();

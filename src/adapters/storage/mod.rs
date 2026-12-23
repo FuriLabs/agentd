@@ -7,6 +7,7 @@ mod wire;
 
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
+use std::sync::Arc;
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -25,7 +26,7 @@ use wire::RecordEnvelope;
 
 pub enum Transcript {
     Memory(Vec<u8>),
-    File(File),
+    File(Arc<File>),
 }
 
 impl Transcript {
@@ -44,7 +45,7 @@ impl Transcript {
         fs::flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(StorageError::lock)?;
         fs::fsync(&directory).map_err(std::io::Error::from)?;
         let replay = Self::replay(id, &mut file)?;
-        Ok(Conversation::new(id, Self::File(file), replay))
+        Ok(Conversation::new(id, Self::File(Arc::new(file)), replay))
     }
 
     fn open_file(directory: &OwnedFd) -> Result<File, StorageError> {
@@ -111,6 +112,7 @@ impl Transcript {
                 buffer.extend_from_slice(bytes);
             }
             Self::File(file) => {
+                let mut file = file.as_ref();
                 file.write_all(bytes)
                     .map_err(|error| TranscriptError::Write(error.into()))?;
                 file.sync_all()
@@ -119,17 +121,28 @@ impl Transcript {
         }
         Ok(())
     }
+
+    async fn append_line(&mut self, line: Vec<u8>) -> Result<(), HistoryWriteError> {
+        let result = if let Self::File(file) = self {
+            let mut transcript = Self::File(Arc::clone(file));
+            tokio::task::spawn_blocking(move || transcript.write(&line))
+                .await
+                .map_err(|error| HistoryWriteError::Write(Box::new(error)))?
+        } else {
+            self.write(&line)
+        };
+        result.map_err(|error| HistoryWriteError::Write(Box::new(error)))
+    }
 }
 
 impl Journal for Transcript {
     fn persistent(&self) -> bool {
         matches!(self, Self::File(_))
     }
-    fn append(&mut self, record: &HistoryRecord) -> Result<(), HistoryWriteError> {
+    async fn append(&mut self, record: &HistoryRecord) -> Result<(), HistoryWriteError> {
         let line = RecordEnvelope::encode(record, LINE_LIMIT)
             .map_err(|error| HistoryWriteError::Encoding(Box::new(error)))?;
-        self.write(&line)
-            .map_err(|error| HistoryWriteError::Write(Box::new(error)))
+        self.append_line(line).await
     }
 }
 

@@ -33,23 +33,30 @@ impl FakeProvider {
     }
 }
 
+#[async_trait::async_trait]
+
 impl Provider for FakeProvider {
-    fn complete(&mut self, messages: &[Message]) -> Result<Vec<ProviderReplyPart>, ProviderError> {
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+    ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
         self.requests.lock().unwrap().push(messages.to_vec());
         Ok(self.replies.pop_front().expect("unexpected provider call"))
     }
 }
 
-#[test]
-fn empty_provider_output_records_failure_instead_of_a_completed_exchange() {
+#[tokio::test]
+async fn empty_provider_output_records_failure_instead_of_a_completed_exchange() {
     let session = SessionId::new(8);
     let run = RunId::new(9);
     for parts in [vec![], vec![ProviderReplyPart::Text(String::new())]] {
         let provider = FakeProvider::new([parts]);
         let mut chat = Conversation::new(session, Records::default(), Default::default());
-        let result = chat.send(&RunCoordinator::default(), run, input("Hello"), |_| {
-            Ok(Box::new(provider))
-        });
+        let result = chat
+            .send(&RunCoordinator::default(), run, input("Hello"), |_| {
+                Ok(Box::new(provider))
+            })
+            .await;
         assert!(result.is_err());
         assert_eq!(
             chat.storage.0,
@@ -66,8 +73,8 @@ fn empty_provider_output_records_failure_instead_of_a_completed_exchange() {
     }
 }
 
-#[test]
-fn one_text_turn_is_saved_in_order() {
+#[tokio::test]
+async fn one_text_turn_is_saved_in_order() {
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
     let coordinator = RunCoordinator::default();
@@ -76,9 +83,11 @@ fn one_text_turn_is_saved_in_order() {
     let mut chat = Conversation::new(session_id, Records::default(), Default::default());
 
     let prompt = "Build a café menu.";
-    let outcome = chat.send(&coordinator, run_id, input(prompt), |_| {
-        Ok(Box::new(provider))
-    });
+    let outcome = chat
+        .send(&coordinator, run_id, input(prompt), |_| {
+            Ok(Box::new(provider))
+        })
+        .await;
     assert_eq!(outcome.unwrap(), "A short menu.");
     assert_eq!(
         *requests.lock().unwrap(),
@@ -103,27 +112,31 @@ fn one_text_turn_is_saved_in_order() {
     assert_eq!(records, expected);
 }
 
-#[test]
-fn a_follow_up_sends_selected_messages_without_saving_them_twice() {
+#[tokio::test]
+async fn a_follow_up_sends_selected_messages_without_saving_them_twice() {
     let session_id = SessionId::new(8);
     let coordinator = RunCoordinator::default();
     let mut chat = Conversation::new(session_id, Records::default(), Default::default());
-    let first_turn = chat.send(
-        &coordinator,
-        RunId::new(9),
-        input("Build a café menu."),
-        |_| Ok(Box::new(FakeProvider::text("A short menu."))),
-    );
+    let first_turn = chat
+        .send(
+            &coordinator,
+            RunId::new(9),
+            input("Build a café menu."),
+            |_| Ok(Box::new(FakeProvider::text("A short menu."))),
+        )
+        .await;
     assert_eq!(first_turn.unwrap(), "A short menu.");
 
     let provider = FakeProvider::text("Tea and coffee.");
     let requests = provider.requests.clone();
-    let follow_up = chat.send(
-        &coordinator,
-        RunId::new(10),
-        input("What should it serve?"),
-        |_| Ok(Box::new(provider)),
-    );
+    let follow_up = chat
+        .send(
+            &coordinator,
+            RunId::new(10),
+            input("What should it serve?"),
+            |_| Ok(Box::new(provider)),
+        )
+        .await;
     assert_eq!(follow_up.unwrap(), "Tea and coffee.");
     let follow_up_prompt = Message::User(vec![UserPart::Text("What should it serve?".into())]);
     assert_eq!(
@@ -163,8 +176,8 @@ impl ToolExecutor for CountItems {
     }
 }
 
-#[test]
-fn one_tool_call_returns_its_saved_result_in_order() {
+#[tokio::test]
+async fn one_tool_call_returns_its_saved_result_in_order() {
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
     let call_id = ToolCallId::new(1);
@@ -184,7 +197,9 @@ fn one_tool_call_returns_its_saved_result_in_order() {
     turn.tools = Some(Box::new(tool));
     let mut chat = Conversation::new(session_id, Records::default(), Default::default());
 
-    let outcome = chat.send(&coordinator, run_id, turn, |_| Ok(Box::new(provider)));
+    let outcome = chat
+        .send(&coordinator, run_id, turn, |_| Ok(Box::new(provider)))
+        .await;
 
     assert_eq!(outcome.unwrap(), "Two.");
     let request = ToolRequest::new(

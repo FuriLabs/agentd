@@ -26,12 +26,16 @@ impl OllamaProvider {
     }
 }
 
+#[async_trait::async_trait]
 impl Provider for OllamaProvider {
-    fn complete(&mut self, messages: &[Message]) -> Result<Vec<ProviderReplyPart>, ProviderError> {
-        self.complete_with_tools(messages, &[])
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+    ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
+        self.complete_with_tools(messages, &[]).await
     }
 
-    fn complete_with_tools(
+    async fn complete_with_tools(
         &mut self,
         messages: &[Message],
         tools: &[Tool],
@@ -40,7 +44,8 @@ impl Provider for OllamaProvider {
         let request = protocol.chat_request(&self.model, messages, tools, None)?;
         let reply: ChatResponse = self
             .client
-            .post_json(self.endpoint.as_str(), &request, None)?;
+            .post_json(self.endpoint.as_str(), &request, None)
+            .await?;
         if reply.error.is_some() || !reply.done || reply.done_reason.as_deref() == Some("length") {
             return Err(ProviderError::InvalidReply);
         }

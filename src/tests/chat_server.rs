@@ -42,16 +42,36 @@ pub(crate) fn serve_tool_turn(
 }
 
 pub(crate) fn respond(
-    mut socket: &mut TcpStream,
+    socket: &mut TcpStream,
     path: &str,
     expected_authorization: Option<&str>,
     status: &str,
     body: &str,
 ) -> Value {
+    let request = read_request(socket, path, expected_authorization);
+    let content_type = if body.starts_with("data:") {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
+    write!(
+        socket,
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    request
+}
+
+pub(crate) fn read_request(
+    socket: &mut TcpStream,
+    path: &str,
+    expected_authorization: Option<&str>,
+) -> Value {
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let mut reader = BufReader::new(&mut socket);
+    let mut reader = BufReader::new(socket);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
     assert_eq!(line.trim_end(), format!("POST {path} HTTP/1.1"));
@@ -80,16 +100,5 @@ pub(crate) fn respond(
     let mut request = vec![0; content_length.expect("missing content length")];
     reader.read_exact(&mut request).unwrap();
 
-    let content_type = if body.starts_with("data:") {
-        "text/event-stream"
-    } else {
-        "application/json"
-    };
-    write!(
-            socket,
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
     serde_json::from_slice(&request).unwrap()
 }

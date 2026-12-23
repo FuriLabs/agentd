@@ -1,10 +1,12 @@
-use super::{AgentError, Credentials, ProviderAccount};
-use crate::adapters::keyring::Keyring;
+use super::{AgentError, ChatClient, Credentials};
+use crate::adapters::keyring::{Keyring, KeyringError};
+use crate::engine::ports::provider::ConnectionError;
 use std::{collections::HashMap, sync::Arc};
 use tokio::task::spawn_blocking;
 use zbus::{OwnedFd, OwnedVariant, fdo};
 
 pub(super) struct Accounts {
+    pub(super) client: ChatClient,
     pub(super) credentials: Arc<Credentials>,
 }
 
@@ -29,10 +31,17 @@ impl Accounts {
         endpoint: String,
         profile: String,
     ) -> fdo::Result<HashMap<String, OwnedVariant>> {
-        let ping = spawn_blocking(move || ProviderAccount::new(&endpoint, &profile)?.ping())
+        let credentials = self.credentials.clone();
+        let account = spawn_blocking(move || credentials.lookup(&endpoint, &profile))
             .await
-            .map_err(AgentError::from)?
-            .map_err(AgentError::Connection)?;
+            .map_err(AgentError::from)??
+            .ok_or_else(|| AgentError::from(KeyringError::Missing))?;
+        let ping = self
+            .client
+            .ping(account.endpoint())
+            .await
+            .map_err(ConnectionError::from)
+            .map_err(AgentError::from)?;
         Ok(HashMap::from([
             ("reachable".into(), OwnedVariant::from(ping.reachable)),
             ("latency_ms".into(), OwnedVariant::from(ping.latency_ms)),

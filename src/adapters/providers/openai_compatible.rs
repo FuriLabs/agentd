@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use crate::core::conversation::Message;
 use crate::core::tools::Tool;
-use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart};
+use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart, TextSink};
 
 use super::{ProviderProtocol, chat::AssistantReply, chat_client::ChatClient};
 
@@ -31,10 +31,16 @@ impl OpenAiCompatibleProvider {
         model: impl Into<String>,
         api_token: Option<SecretString>,
     ) -> Result<Self, ProviderError> {
-        Self::build(Self::parse_endpoint(endpoint)?, model.into(), api_token)
+        Self::build(
+            ChatClient::try_new()?,
+            Self::parse_endpoint(endpoint)?,
+            model.into(),
+            api_token,
+        )
     }
 
-    pub(super) fn build(
+    pub(crate) fn build(
+        client: ChatClient,
         endpoint: Url,
         model: String,
         api_token: Option<SecretString>,
@@ -45,7 +51,7 @@ impl OpenAiCompatibleProvider {
         let authorization = api_token.map(Self::authorization_header).transpose()?;
         Ok(Self {
             authorization,
-            client: ChatClient::try_new()?,
+            client,
             endpoint,
             model,
             pending_call_id: None,
@@ -82,11 +88,12 @@ impl OpenAiCompatibleProvider {
     }
 }
 
+#[async_trait::async_trait]
 impl Provider for OpenAiCompatibleProvider {
-    fn stream_text(
+    async fn stream_text(
         &mut self,
         messages: &[Message],
-        delta: &mut dyn FnMut(&str) -> bool,
+        sink: &mut dyn TextSink,
     ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
         let protocol = ProviderProtocol::OpenAiCompatible;
         let mut request = protocol.chat_request(
@@ -96,23 +103,27 @@ impl Provider for OpenAiCompatibleProvider {
             self.pending_call_id.take().as_deref(),
         )?;
         request["stream"] = true.into();
-        let response =
-            self.client
-                .post(self.endpoint.clone(), &request, self.authorization.clone())?;
+        let response = self
+            .client
+            .post(self.endpoint.clone(), &request, self.authorization.clone())
+            .await?;
         if super::stream::is_event_stream(&response) {
-            let text = super::stream::read_reply(response, delta)?;
+            let text = super::stream::read_reply(response, sink).await?;
             return Ok(vec![ProviderReplyPart::Text(text)]);
         }
         // Some compatible endpoints return a single JSON response even with stream=true.
-        let reply: ChatResponse = ChatClient::read_json_response(response)?;
+        let reply: ChatResponse = ChatClient::read_json_response(response).await?;
         Ok(reply.into_message()?.into_parts(protocol, &[])?.0)
     }
 
-    fn complete(&mut self, messages: &[Message]) -> Result<Vec<ProviderReplyPart>, ProviderError> {
-        self.complete_with_tools(messages, &[])
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+    ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
+        self.complete_with_tools(messages, &[]).await
     }
 
-    fn complete_with_tools(
+    async fn complete_with_tools(
         &mut self,
         messages: &[Message],
         tools: &[Tool],
@@ -124,9 +135,10 @@ impl Provider for OpenAiCompatibleProvider {
             tools,
             self.pending_call_id.take().as_deref(),
         )?;
-        let reply: ChatResponse =
-            self.client
-                .post_json(self.endpoint.clone(), &request, self.authorization.clone())?;
+        let reply: ChatResponse = self
+            .client
+            .post_json(self.endpoint.clone(), &request, self.authorization.clone())
+            .await?;
         let (parts, call_id) = reply.into_message()?.into_parts(protocol, tools)?;
         self.pending_call_id = call_id;
         Ok(parts)

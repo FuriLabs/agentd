@@ -21,10 +21,22 @@ use crate::core::runs::{RunId, RunOutcome, SessionId};
 use crate::engine::ports::history::Journal;
 use crate::engine::ports::provider::{ConnectionError, Provider};
 use crate::engine::ports::tools::ToolExecutor;
-use crate::engine::runs::RunCoordinator;
+use crate::engine::runs::{RunCancellation, RunCoordinator};
 
 type Fields = BTreeMap<String, String>;
 pub(crate) type TakeAmendment = Box<dyn FnOnce() -> Option<String> + Send>;
+
+async fn connect_provider(
+    model: String,
+    connect: impl FnOnce(&str) -> Result<Box<dyn Provider>, ConnectionError> + Send + 'static,
+    cancel: &RunCancellation<'_>,
+) -> Result<Option<Box<dyn Provider>>, ConversationError> {
+    let provider = tokio::task::spawn_blocking(move || connect(&model)).await?;
+    if cancel.is_requested() {
+        return Ok(None);
+    }
+    Ok(Some(provider?))
+}
 
 pub struct Conversation<S> {
     pub storage: S,
@@ -98,33 +110,35 @@ impl<S: Journal> Conversation<S> {
         }
     }
 
-    pub fn send(
+    pub async fn send(
         &mut self,
         runs: &RunCoordinator,
         run: RunId,
         input: TurnInput,
-        connect: impl FnOnce(&str) -> Result<Box<dyn Provider>, ConnectionError>,
+        connect: impl FnOnce(&str) -> Result<Box<dyn Provider>, ConnectionError> + Send + 'static,
     ) -> Result<String, ConversationError> {
         if self.requires_reopen {
             return Err(ConversationError::Closed);
         }
         let mut context = self.prepare(&input)?;
-        let outcome = runs.run_scoped(self.id, run, |cancel| {
-            let provider = connect(&input.model);
-            if cancel.is_requested() {
-                return Ok(RunOutcome::Cancelled);
-            }
-            let mut provider = provider?;
-            if self.history.needs_compaction(context.bytes) {
-                self.summarize(run, provider.as_mut(), cancel)?;
-            }
-            if cancel.is_requested() {
-                return Ok(RunOutcome::Cancelled);
-            }
-            Turn::new(self, run, provider.as_mut())
-                .with_options(input.tools, input.take_amendment)
-                .run(input.prompt, &mut context, cancel)
-        })?;
+        let outcome = runs
+            .run_scoped(self.id, run, async |cancel| {
+                let Some(mut provider) = connect_provider(input.model, connect, cancel).await?
+                else {
+                    return Ok(RunOutcome::Cancelled);
+                };
+                if self.history.needs_compaction(context.bytes) {
+                    self.summarize(run, provider.as_mut(), cancel).await?;
+                }
+                if cancel.is_requested() {
+                    return Ok(RunOutcome::Cancelled);
+                }
+                Turn::new(self, run, provider.as_mut())
+                    .with_options(input.tools, input.take_amendment)
+                    .run(input.prompt, &mut context, cancel)
+                    .await
+            })
+            .await?;
         self.completed_reply(outcome)
     }
 

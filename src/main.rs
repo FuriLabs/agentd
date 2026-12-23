@@ -14,9 +14,17 @@ fn main() -> std::process::ExitCode {
     use engine::ports::provider::ConnectionError;
     use std::process::ExitCode;
 
-    let agent = adapters::dbus::Agent::new(|account, model| {
-        account.ok_or(ConnectionError::NoSelection)?.connect(model)
-    });
+    let agent = match adapters::dbus::Agent::try_new(|client, account, model| {
+        account
+            .ok_or(ConnectionError::NoSelection)?
+            .connect(client, model)
+    }) {
+        Ok(agent) => agent,
+        Err(error) => {
+            ErrorReport::log("startup", "could not initialize HTTP client", &error);
+            return ExitCode::FAILURE;
+        }
+    };
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {

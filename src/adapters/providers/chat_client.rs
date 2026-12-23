@@ -1,11 +1,9 @@
 //! Shared HTTP transport for model providers.
 
 use super::HttpError;
-use std::io::Read;
 
 use reqwest::{
-    IntoUrl,
-    blocking::{Client, Response},
+    Client, IntoUrl, Response,
     header::{AUTHORIZATION, HeaderValue},
     redirect::Policy,
 };
@@ -16,18 +14,19 @@ use crate::engine::ports::provider::ProviderError;
 use crate::configs::provider::MAX_RESPONSE_BYTES;
 
 /// A reusable HTTP client for bounded JSON chat requests.
-pub(super) struct ChatClient {
+#[derive(Clone)]
+pub(crate) struct ChatClient {
     client: Client,
 }
 
 impl ChatClient {
-    pub(super) fn ping(&self, url: &str) -> Result<PingInfo, ProviderError> {
+    pub(crate) async fn ping(&self, url: &str) -> Result<PingInfo, ProviderError> {
         let request = self
             .client
             .head(url)
             .timeout(crate::configs::provider::PING_TIMEOUT);
         let start = std::time::Instant::now();
-        let response = request.send();
+        let response = request.send().await;
         let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let reachable = match response {
             Ok(_) => true,
@@ -40,7 +39,7 @@ impl ChatClient {
         })
     }
 
-    pub(super) fn try_new() -> Result<Self, ProviderError> {
+    pub(crate) fn try_new() -> Result<Self, ProviderError> {
         let client = Client::builder()
             .no_proxy()
             .redirect(Policy::none())
@@ -49,16 +48,16 @@ impl ChatClient {
         Ok(Self { client })
     }
 
-    pub(super) fn post_json<T: DeserializeOwned>(
+    pub(super) async fn post_json<T: DeserializeOwned>(
         &self,
         endpoint: impl IntoUrl,
         request: &impl Serialize,
         authorization: Option<HeaderValue>,
     ) -> Result<T, ProviderError> {
-        Self::read_json_response(self.post(endpoint, request, authorization)?)
+        Self::read_json_response(self.post(endpoint, request, authorization).await?).await
     }
 
-    pub(super) fn post(
+    pub(super) async fn post(
         &self,
         endpoint: impl IntoUrl,
         request: &impl Serialize,
@@ -68,7 +67,7 @@ impl ChatClient {
         if let Some(authorization) = authorization {
             post = post.header(AUTHORIZATION, authorization);
         }
-        let response = post.send()?;
+        let response = post.send().await?;
         let status = response.status();
         if !status.is_success() {
             return Err(ProviderError::HttpStatus(status.as_u16()));
@@ -77,17 +76,15 @@ impl ChatClient {
         Ok(response)
     }
 
-    pub(super) fn read_json_response<T: DeserializeOwned>(
-        response: Response,
+    pub(super) async fn read_json_response<T: DeserializeOwned>(
+        mut response: Response,
     ) -> Result<T, ProviderError> {
         let mut body = Vec::new();
-        // Read one extra byte to distinguish a full response from an oversized one.
-        response
-            .take(MAX_RESPONSE_BYTES + 1)
-            .read_to_end(&mut body)
-            .map_err(HttpError::Read)?;
-        if body.len() as u64 > MAX_RESPONSE_BYTES {
-            return Err(ProviderError::Unavailable);
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() as u64 > MAX_RESPONSE_BYTES - body.len() as u64 {
+                return Err(ProviderError::Unavailable);
+            }
+            body.extend_from_slice(&chunk);
         }
         Ok(serde_json::from_slice(&body).map_err(HttpError::Json)?)
     }

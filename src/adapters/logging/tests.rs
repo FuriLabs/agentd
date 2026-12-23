@@ -19,8 +19,8 @@ fn provider_errors_keep_the_http_cause_and_hide_status_details() {
     );
 }
 
-#[test]
-fn provider_connection_errors_keep_the_cause_but_hide_the_endpoint() {
+#[tokio::test]
+async fn provider_connection_errors_keep_the_cause_but_hide_the_endpoint() {
     use crate::adapters::providers::openai_compatible::OpenAiCompatibleProvider;
     use crate::engine::ports::provider::Provider;
 
@@ -30,7 +30,7 @@ fn provider_connection_errors_keep_the_cause_but_hide_the_endpoint() {
         Some("private-token".into()),
     )
     .unwrap();
-    let error = provider.complete(&[]).unwrap_err();
+    let error = provider.complete(&[]).await.unwrap_err();
     let report = ErrorReport::from_error("Send", &error.to_string(), &error).message;
     assert!(report.contains("connection"), "{report}");
     assert!(
@@ -47,8 +47,8 @@ fn provider_connection_errors_keep_the_cause_but_hide_the_endpoint() {
     }
 }
 
-#[test]
-fn provider_status_is_local_and_excludes_the_response_body() {
+#[tokio::test]
+async fn provider_status_is_local_and_excludes_the_response_body() {
     use crate::adapters::providers::ollama::OllamaProvider;
     use crate::engine::ports::provider::Provider;
     let (port, server) = crate::tests::chat_server::serve_chat(
@@ -60,6 +60,7 @@ fn provider_status_is_local_and_excludes_the_response_body() {
     let error = OllamaProvider::try_new("test", port)
         .unwrap()
         .complete(&[])
+        .await
         .unwrap_err();
     server.join().unwrap();
     let report = ErrorReport::from_error("Send", &error.to_string(), &error).message;
@@ -68,8 +69,8 @@ fn provider_status_is_local_and_excludes_the_response_body() {
     assert!(!report.contains("private-content"));
 }
 
-#[test]
-fn invalid_provider_json_keeps_the_parser_error_out_of_logs() {
+#[tokio::test]
+async fn invalid_provider_json_keeps_the_parser_error_out_of_logs() {
     use crate::adapters::providers::ollama::OllamaProvider;
     use crate::engine::ports::provider::Provider;
     let (port, server) = crate::tests::chat_server::serve_chat(
@@ -81,6 +82,7 @@ fn invalid_provider_json_keeps_the_parser_error_out_of_logs() {
     let error = OllamaProvider::try_new("test", port)
         .unwrap()
         .complete(&[])
+        .await
         .unwrap_err();
     server.join().unwrap();
     let report = ErrorReport::from_error("Send", &error.to_string(), &error).message;

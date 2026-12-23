@@ -2,9 +2,11 @@
 
 use std::{
     fmt,
+    mem::DropGuard,
     num::NonZeroUsize,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
+use tokio_util::sync::CancellationToken;
 
 use super::{
     ActiveRun, AdmissionError, AdmissionUnavailable, DEFAULT_MAX_ACTIVE_RUNS, RunAdmission,
@@ -21,12 +23,22 @@ pub struct RunCancellation<'a>(&'a RunProgress);
 impl RunCancellation<'_> {
     /// Returns whether the coordinator has requested cancellation.
     pub fn is_requested(&self) -> bool {
-        self.0.status() == RunStatus::CancellationRequested
+        self.0.cancel.is_cancelled()
+    }
+
+    /// Drop pending provider I/O on cancellation, never a journal write or tool action.
+    pub(crate) async fn until_cancelled<T>(&self, request: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = self.0.cancel.cancelled() => None,
+            result = request => (!self.is_requested()).then_some(result),
+        }
     }
 }
 
 pub(super) struct RunProgress {
     run: ActiveRun,
+    cancel: CancellationToken,
     phase: Mutex<RunStatus>,
 }
 
@@ -40,6 +52,7 @@ impl RunProgress {
     pub(super) fn new(run: ActiveRun) -> Self {
         Self {
             run,
+            cancel: CancellationToken::new(),
             phase: Mutex::new(RunStatus::Working),
         }
     }
@@ -53,6 +66,7 @@ impl RunProgress {
         match *phase {
             RunStatus::Working => {
                 *phase = RunStatus::CancellationRequested;
+                self.cancel.cancel();
                 CancellationRequest::Accepted
             }
             RunStatus::CancellationRequested => CancellationRequest::AlreadyRequested,
@@ -165,18 +179,27 @@ impl RunCoordinator {
     }
 
     /// Hold a reservation through the final write when no fallible cleanup is needed.
-    pub(crate) fn run_scoped<E>(
+    pub(crate) async fn run_scoped<E>(
         &self,
         session_id: SessionId,
         run_id: RunId,
-        work: impl FnOnce(&RunCancellation<'_>) -> Result<RunOutcome, E>,
+        work: impl AsyncFnOnce(&RunCancellation<'_>) -> Result<RunOutcome, E>,
     ) -> Result<RunOutcome, E>
     where
         E: From<AdmissionError> + From<AdmissionUnavailable>,
     {
-        let progress = self.start::<E>(session_id, run_id)?;
-        let result = work(&RunCancellation(&progress));
+        let progress = self.lock_admission()?.admit(session_id, run_id)?;
+        // A dropped future or panic skips finish. Only scoped work has no cleanup to retry.
+        let reservation = DropGuard::new(run_id, |id| {
+            self.admission
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .release(id);
+        });
+        self.emit(progress.run, RunEventKind::Admitted);
+        let result = work(&RunCancellation(&progress)).await;
         self.begin_cleanup(&progress);
+        DropGuard::dismiss(reservation);
         self.finish(progress.run, &result)?;
         result
     }
@@ -188,7 +211,8 @@ impl RunCoordinator {
         run_id: RunId,
         worker: &'a mut W,
     ) -> RunResult<'a, W> {
-        let progress = self.start::<RunError<_, _>>(session_id, run_id)?;
+        let progress = self.lock_admission()?.admit(session_id, run_id)?;
+        self.emit(progress.run, RunEventKind::Admitted);
         let work = worker.run(&RunCancellation(&progress));
         CleanupRecovery {
             coordinator: self,
@@ -197,15 +221,6 @@ impl RunCoordinator {
             progress,
         }
         .retry()
-    }
-
-    fn start<E>(&self, session_id: SessionId, run_id: RunId) -> Result<Arc<RunProgress>, E>
-    where
-        E: From<AdmissionError> + From<AdmissionUnavailable>,
-    {
-        let progress = self.lock_admission()?.admit(session_id, run_id)?;
-        self.emit(progress.run, RunEventKind::Admitted);
-        Ok(progress)
     }
 
     fn begin_cleanup(&self, progress: &RunProgress) {

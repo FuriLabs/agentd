@@ -1,5 +1,5 @@
 use super::{
-    Agent, AgentError, Connect, Credentials, ProviderAccount,
+    Agent, AgentError, ChatClient, Connect, Credentials, ProviderAccount,
     run::{Operation, RunPhase},
 };
 use crate::adapters::{
@@ -31,10 +31,11 @@ pub(super) struct Chat {
     owner: OwnedUniqueName,
     persistent: bool,
     conversation: Arc<tokio::sync::Mutex<Conversation<Transcript>>>,
-    state: Arc<Mutex<ChatState>>,
+    pub(super) state: Arc<Mutex<ChatState>>,
     credentials: Arc<Credentials>,
     pub(super) runs: Arc<RunCoordinator>,
     pub(super) connect: Connect,
+    pub(super) client: ChatClient,
 }
 
 #[derive(Default)]
@@ -65,6 +66,7 @@ impl Chat {
             credentials: agent.credentials.clone(),
             runs: agent.runs.clone(),
             connect: agent.connect,
+            client: agent.client.clone(),
         }
     }
 

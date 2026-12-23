@@ -47,7 +47,7 @@ impl<'a, S: Journal> Turn<'a, S> {
         self
     }
 
-    pub(super) fn run(
+    pub(super) async fn run(
         mut self,
         prompt: String,
         context: &mut PreparedContext,
@@ -59,13 +59,15 @@ impl<'a, S: Journal> Turn<'a, S> {
             .recent_messages(context.remaining_bytes());
         messages.extend(context.reference.take());
 
-        self.record_event(HistoryStage::Admission, RunEventKind::Admitted)?;
-        self.append_prompt(&mut messages, prompt, Some(context))?;
-        let outcome = match self.exchange(messages, cancel) {
+        self.record_event(HistoryStage::Admission, RunEventKind::Admitted)
+            .await?;
+        self.append_prompt(&mut messages, prompt, Some(context))
+            .await?;
+        let outcome = match self.exchange(messages, cancel).await {
             Ok(outcome) => outcome,
             Err(ConversationError::Provider(provider_error)) => {
                 let failed = self.event(RunEventKind::Failed);
-                if let Err(error) = self.conversation.append_record(failed, None) {
+                if let Err(error) = self.conversation.append_record(failed, None).await {
                     return Err(ConversationError::ProviderAndHistory {
                         provider_error,
                         stage: HistoryStage::FinalOutcome,
@@ -81,9 +83,11 @@ impl<'a, S: Journal> Turn<'a, S> {
             self.record_event(
                 HistoryStage::Cancellation,
                 RunEventKind::CancellationRequested,
-            )?;
+            )
+            .await?;
         }
-        self.record_event(HistoryStage::FinalOutcome, RunEventKind::Finished(outcome))?;
+        self.record_event(HistoryStage::FinalOutcome, RunEventKind::Finished(outcome))
+            .await?;
         Ok(outcome)
     }
 
@@ -91,15 +95,17 @@ impl<'a, S: Journal> Turn<'a, S> {
         HistoryEntry::Lifecycle(RunEvent::new(self.run_id, self.conversation.id, kind))
     }
 
-    fn record_event(
+    async fn record_event(
         &mut self,
         stage: HistoryStage,
         kind: RunEventKind,
     ) -> Result<(), ConversationError> {
-        self.conversation.record(stage, self.event(kind), None)
+        self.conversation
+            .record(stage, self.event(kind), None)
+            .await
     }
 
-    fn record_message(
+    async fn record_message(
         &mut self,
         stage: HistoryStage,
         message: Message,
@@ -110,54 +116,56 @@ impl<'a, S: Journal> Turn<'a, S> {
             run_id: self.run_id,
             message,
         };
-        self.conversation.record(stage, entry, context)
+        self.conversation.record(stage, entry, context).await
     }
 
-    fn append_prompt(
+    async fn append_prompt(
         &mut self,
         messages: &mut Vec<Message>,
         text: String,
         context: Option<&mut PreparedContext>,
     ) -> Result<(), ConversationError> {
         let prompt = Message::User(vec![UserPart::Text(text)]);
-        self.record_message(HistoryStage::Prompt, prompt.clone(), context)?;
+        self.record_message(HistoryStage::Prompt, prompt.clone(), context)
+            .await?;
         messages.push(prompt);
         Ok(())
     }
 
-    fn execute_tool(
+    async fn execute_tool(
         &mut self,
         parts: &[AssistantPart],
         request: &ToolRequest,
-        executor: &mut dyn ToolExecutor,
+        mut executor: Box<dyn ToolExecutor + Send>,
         cancel: &RunCancellation<'_>,
     ) -> Result<Option<Message>, ConversationError> {
         self.record_message(
             HistoryStage::ToolRequest,
             Message::Assistant(parts.to_vec()),
             None,
-        )?;
+        )
+        .await?;
         if cancel.is_requested() {
             return Ok(None);
         }
-        let result = Message::ToolResult(ToolResult::new(request.id(), executor.execute(request)));
-        self.record_message(HistoryStage::ToolResult, result.clone(), None)?;
+        let request = request.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            Message::ToolResult(ToolResult::new(request.id(), executor.execute(&request)))
+        })
+        .await?;
+        self.record_message(HistoryStage::ToolResult, result.clone(), None)
+            .await?;
         Ok(Some(result))
     }
 
-    fn exchange(
+    async fn exchange(
         &mut self,
         mut messages: Vec<Message>,
         cancel: &RunCancellation<'_>,
     ) -> Result<RunOutcome, ConversationError> {
-        if cancel.is_requested() {
+        let Some(reply) = cancel.until_cancelled(self.reply(&messages)).await else {
             return Ok(RunOutcome::Cancelled);
-        }
-
-        let reply = self.reply(&messages);
-        if cancel.is_requested() {
-            return Ok(RunOutcome::Cancelled);
-        }
+        };
         let parts = reply?;
         let amendment = self
             .take_amendment
@@ -170,44 +178,44 @@ impl<'a, S: Journal> Turn<'a, S> {
         let executor = self.tool.take();
         if let Some(text) = amendment {
             // Supersede the draft or proposed tool call before executing it.
-            self.append_prompt(&mut messages, text, None)?;
-        } else if let (Some((_, mut executor)), Some(request)) = (executor, request) {
-            let Some(result) = self.execute_tool(&parts, request, executor.as_mut(), cancel)?
-            else {
+            self.append_prompt(&mut messages, text, None).await?;
+        } else if let (Some((_, executor)), Some(request)) = (executor, request) {
+            let Some(result) = self.execute_tool(&parts, request, executor, cancel).await? else {
                 return Ok(RunOutcome::Cancelled);
             };
             messages.extend([Message::Assistant(parts), result]);
         } else {
-            return self.record_reply(parts);
+            return self.record_reply(parts).await;
         }
-        if cancel.is_requested() {
+        let Some(reply) = cancel.until_cancelled(self.reply(&messages)).await else {
             return Ok(RunOutcome::Cancelled);
-        }
-        let reply = self.reply(&messages);
-        if cancel.is_requested() {
-            return Ok(RunOutcome::Cancelled);
-        }
-        self.record_reply(reply?)
+        };
+        self.record_reply(reply?).await
     }
 
-    fn record_reply(&mut self, parts: Vec<AssistantPart>) -> Result<RunOutcome, ConversationError> {
+    async fn record_reply(
+        &mut self,
+        parts: Vec<AssistantPart>,
+    ) -> Result<RunOutcome, ConversationError> {
         if !parts
             .iter()
             .any(|part| matches!(part, AssistantPart::Text(text) if !text.is_empty()))
         {
             return Err(ProviderError::InvalidReply.into());
         }
-        self.record_message(HistoryStage::Reply, Message::Assistant(parts), None)?;
+        self.record_message(HistoryStage::Reply, Message::Assistant(parts), None)
+            .await?;
         Ok(RunOutcome::Completed)
     }
 
-    fn reply(&mut self, messages: &[Message]) -> Result<Vec<AssistantPart>, ProviderError> {
+    async fn reply(&mut self, messages: &[Message]) -> Result<Vec<AssistantPart>, ProviderError> {
         let (mut available_id, tools) = match &self.tool {
             Some((id, executor)) => (Some(*id), executor.tools()),
             None => (None, &[][..]),
         };
         self.provider
-            .complete_with_tools(messages, tools)?
+            .complete_with_tools(messages, tools)
+            .await?
             .into_iter()
             .map(|part| match part {
                 ProviderReplyPart::Text(text) => Ok(AssistantPart::Text(text)),

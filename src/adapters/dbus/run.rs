@@ -14,7 +14,7 @@ use crate::core::{
 use crate::engine::{
     conversation::{Conversation, ConversationError, TurnInput},
     ports::{
-        provider::{Provider, ProviderError, ProviderReplyPart},
+        provider::{Provider, ProviderError, ProviderReplyPart, TextSink},
         tools::ToolExecutor,
     },
     runs::RunId,
@@ -184,36 +184,40 @@ impl ToolExecutor for ObservedWorkspace {
 struct ObservedProvider {
     inner: Box<dyn Provider>,
     events: mpsc::Sender<Event>,
-    chat: Chat,
 }
 
+#[async_trait::async_trait]
+impl TextSink for mpsc::Sender<Event> {
+    async fn push(&mut self, text: String) -> Result<(), ProviderError> {
+        self.send(Event::Delta(text))
+            .await
+            .map_err(|_| ProviderError::Unavailable)
+    }
+}
+
+#[async_trait::async_trait]
 impl Provider for ObservedProvider {
-    fn complete(&mut self, messages: &[Message]) -> Result<Vec<ProviderReplyPart>, ProviderError> {
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+    ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
         let _ = self
             .events
-            .blocking_send(Event::Activity(Activity::Compacting));
-        self.inner.complete(messages)
+            .send(Event::Activity(Activity::Compacting))
+            .await;
+        self.inner.complete(messages).await
     }
 
-    fn complete_with_tools(
+    async fn complete_with_tools(
         &mut self,
         messages: &[Message],
         tools: &[Tool],
     ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
-        let _ = self
-            .events
-            .blocking_send(Event::Activity(Activity::Thinking));
+        let _ = self.events.send(Event::Activity(Activity::Thinking)).await;
         if !tools.is_empty() {
-            return self.inner.complete_with_tools(messages, tools);
+            return self.inner.complete_with_tools(messages, tools).await;
         }
-        self.inner.stream_text(messages, &mut |text| {
-            if self.chat.is_cancelling() {
-                return false;
-            }
-            self.events
-                .blocking_send(Event::Delta(text.to_owned()))
-                .is_ok()
-        })
+        self.inner.stream_text(messages, &mut self.events).await
     }
 }
 
@@ -249,8 +253,10 @@ impl Chat {
         tokio::spawn(async move {
             chat.publish_run_status(&emitter, id).await;
             let worker = chat.clone();
-            let task = tokio::task::spawn_blocking(move || {
-                worker.execute_run(id, conversation, model, input, events)
+            let task = tokio::spawn(async move {
+                worker
+                    .execute_run(id, conversation, model, input, events)
+                    .await
             });
             // Drain the bounded channel before joining: the worker may be waiting to send.
             chat.forward_progress(&emitter, id, receiver).await;
@@ -281,7 +287,7 @@ impl Chat {
         else {
             return None;
         };
-        let chat = self.clone();
+        let state = Arc::clone(&self.state);
         let tools = workspace.map(|workspace| {
             Box::new(ObservedWorkspace {
                 workspace,
@@ -294,18 +300,11 @@ impl Chat {
             model: model.to_owned(),
             context: fields,
             tools,
-            take_amendment: Some(Box::new(move || {
-                chat.lock_state().ok()?.phase.take_amendment()
-            })),
+            take_amendment: Some(Box::new(move || state.lock().ok()?.phase.take_amendment())),
         })
     }
 
-    fn is_cancelling(&self) -> bool {
-        self.lock_state()
-            .is_ok_and(|state| matches!(state.phase, RunPhase::Cancelling))
-    }
-
-    fn execute_run(
+    async fn execute_run(
         &self,
         id: RunId,
         mut conversation: OwnedMutexGuard<Conversation<Transcript>>,
@@ -320,23 +319,27 @@ impl Chat {
             }
             state.account.clone()
         };
-        let connect = |model: &str| {
+        let state = Arc::clone(&self.state);
+        let runs = Arc::clone(&self.runs);
+        let client = self.client.clone();
+        let connect_account = self.connect;
+        let connect = move |model: &str| {
             // Cancellation may have arrived between submission and run admission.
-            if self.is_cancelling() {
-                let _ = self.runs.request_cancel(id);
+            if state
+                .lock()
+                .is_ok_and(|state| matches!(state.phase, RunPhase::Cancelling))
+            {
+                let _ = runs.request_cancel(id);
                 return Err(ProviderError::Unavailable.into());
             }
-            let inner = (self.connect)(account.as_deref(), model)?;
-            Ok(Box::new(ObservedProvider {
-                inner,
-                events: events.clone(),
-                chat: self.clone(),
-            }) as Box<dyn Provider>)
+            let inner = connect_account(client, account.as_deref(), model)?;
+            Ok(Box::new(ObservedProvider { inner, events }) as Box<dyn Provider>)
         };
         let result = match input {
-            Some(input) => conversation.send(&self.runs, id, input, connect),
+            Some(input) => conversation.send(&self.runs, id, input, connect).await,
             None => conversation
                 .compact(&self.runs, id, &model, true, connect)
+                .await
                 .map(|()| String::new()),
         };
         self.lock_state()?.context_bytes = conversation.context_bytes();

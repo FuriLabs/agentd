@@ -5,17 +5,18 @@ use std::num::NonZeroU64;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 impl<S: Journal> Conversation<S> {
-    pub(super) fn record(
+    pub(super) async fn record(
         &mut self,
         stage: HistoryStage,
         entry: HistoryEntry,
         context: Option<&mut PreparedContext>,
     ) -> Result<(), ConversationError> {
         self.append_record(entry, context)
+            .await
             .map_err(|error| ConversationError::History { stage, error })
     }
 
-    pub(super) fn append_record(
+    pub(super) async fn append_record(
         &mut self,
         entry: HistoryEntry,
         mut context: Option<&mut PreparedContext>,
@@ -38,7 +39,7 @@ impl<S: Journal> Conversation<S> {
         }
         // If either append or replay fails, disk and memory may disagree.
         self.requires_reopen = true;
-        self.storage.append(&record)?;
+        self.storage.append(&record).await?;
         self.history
             .apply_record(record)
             .map_err(|_| HistoryWriteError::UnsupportedEntry)?;

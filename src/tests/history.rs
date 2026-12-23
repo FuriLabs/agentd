@@ -23,7 +23,7 @@ impl Journal for Records {
         false
     }
 
-    fn append(&mut self, record: &HistoryRecord) -> Result<(), HistoryWriteError> {
+    async fn append(&mut self, record: &HistoryRecord) -> Result<(), HistoryWriteError> {
         self.0.push(record.entry().clone());
         Ok(())
     }

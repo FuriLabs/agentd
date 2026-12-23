@@ -11,8 +11,8 @@ fn serve_one_chat(status: &'static str, body: impl Into<String>) -> (u16, JoinHa
     serve_chat("/api/chat", None, status, body)
 }
 
-#[test]
-fn an_ollama_reply_crosses_http_and_is_saved_in_history() {
+#[tokio::test]
+async fn an_ollama_reply_crosses_http_and_is_saved_in_history() {
     let (port, server) = serve_one_chat(
         "200 OK",
         r#"{"done":true,"message":{"role":"assistant","content":"A short menu."}}"#,
@@ -20,7 +20,7 @@ fn an_ollama_reply_crosses_http_and_is_saved_in_history() {
 
     let prompt = "Build a café menu.";
     let provider = OllamaProvider::try_new("test-model", port).unwrap();
-    super::assert_recorded_reply(provider, prompt);
+    super::assert_recorded_reply(provider, prompt).await;
     assert_eq!(
         server.join().unwrap(),
         json!({
@@ -31,8 +31,8 @@ fn an_ollama_reply_crosses_http_and_is_saved_in_history() {
     );
 }
 
-#[test]
-fn ollama_distinguishes_rejection_from_unavailability_and_invalid_replies() {
+#[tokio::test]
+async fn ollama_distinguishes_rejection_from_unavailability_and_invalid_replies() {
     for (status, body, expected) in [
         (
             "404 Not Found",
@@ -59,7 +59,9 @@ fn ollama_distinguishes_rejection_from_unavailability_and_invalid_replies() {
     ] {
         let (port, server) = serve_one_chat(status, body);
         let mut provider = OllamaProvider::try_new("test-model", port).unwrap();
-        let result = provider.complete(&[Message::User(vec![UserPart::Text("Hello".into())])]);
+        let result = provider
+            .complete(&[Message::User(vec![UserPart::Text("Hello".into())])])
+            .await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
@@ -70,8 +72,8 @@ fn ollama_distinguishes_rejection_from_unavailability_and_invalid_replies() {
     }
 }
 
-#[test]
-fn ollama_rejects_an_image_before_sending_the_request() {
+#[tokio::test]
+async fn ollama_rejects_an_image_before_sending_the_request() {
     let mut provider = OllamaProvider::try_new("test-model", 0).unwrap();
     let message = Message::User(vec![
         UserPart::Text("Look at this.".into()),
@@ -79,13 +81,13 @@ fn ollama_rejects_an_image_before_sending_the_request() {
     ]);
 
     assert!(matches!(
-        provider.complete(&[message]),
+        provider.complete(&[message]).await,
         Err(ProviderError::UnsupportedInput)
     ));
 }
 
-#[test]
-fn ollama_rejects_a_response_over_ten_mib_even_if_the_json_is_valid() {
+#[tokio::test]
+async fn ollama_rejects_a_response_over_ten_mib_even_if_the_json_is_valid() {
     let mut body =
         String::from(r#"{"done":true,"message":{"role":"assistant","content":"Hello"}}"#);
     let oversized_length = 10 * 1024 * 1024 + 1;
@@ -93,7 +95,9 @@ fn ollama_rejects_a_response_over_ten_mib_even_if_the_json_is_valid() {
     let (port, server) = serve_one_chat("200 OK", body);
     let mut provider = OllamaProvider::try_new("test-model", port).unwrap();
 
-    let result = provider.complete(&[Message::User(vec![UserPart::Text("Hello".into())])]);
+    let result = provider
+        .complete(&[Message::User(vec![UserPart::Text("Hello".into())])])
+        .await;
 
     assert!(matches!(result, Err(ProviderError::Unavailable)));
     server.join().unwrap();

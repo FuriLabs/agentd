@@ -1,8 +1,13 @@
 //! Bounded Chat Completions text stream. Tool proposals use the JSON path.
 use super::HttpError;
-use crate::{configs::provider::MAX_RESPONSE_BYTES, engine::ports::provider::ProviderError};
+use crate::{
+    configs::provider::MAX_RESPONSE_BYTES,
+    engine::ports::provider::{ProviderError, TextSink},
+};
+use futures_util::TryStreamExt;
 use serde::{Deserialize, de::IgnoredAny};
-use std::io::{BufRead, BufReader, Read};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, Take};
+use tokio_util::io::StreamReader;
 
 #[derive(Deserialize)]
 struct Chunk {
@@ -27,7 +32,7 @@ struct Delta {
     function_call: Option<IgnoredAny>,
 }
 
-pub(super) fn is_event_stream(response: &reqwest::blocking::Response) -> bool {
+pub(super) fn is_event_stream(response: &reqwest::Response) -> bool {
     response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -58,16 +63,19 @@ impl Choice {
     }
 }
 
-pub(super) fn read_reply(
-    source: impl Read,
-    on_delta: &mut dyn FnMut(&str) -> bool,
+pub(super) async fn read_reply(
+    response: reqwest::Response,
+    sink: &mut dyn TextSink,
 ) -> Result<String, ProviderError> {
-    let mut reader = BufReader::new(source).take(MAX_RESPONSE_BYTES + 1);
+    let chunks = response
+        .bytes_stream()
+        .map_err(|error| std::io::Error::other(error.without_url()));
+    let mut reader = StreamReader::new(chunks).take(MAX_RESPONSE_BYTES + 1);
     let mut reply = String::new();
     let mut line = String::new();
     let mut event = String::new();
     loop {
-        read_event(&mut reader, &mut line, &mut event)?;
+        read_event(&mut reader, &mut line, &mut event).await?;
         if event.trim() == "[DONE]" {
             break;
         }
@@ -80,9 +88,7 @@ pub(super) fn read_reply(
                 continue;
             };
             reply.push_str(&text);
-            if !on_delta(&text) {
-                return Err(ProviderError::Unavailable);
-            }
+            sink.push(text).await?;
         }
     }
     if reply.is_empty() {
@@ -92,15 +98,15 @@ pub(super) fn read_reply(
 }
 
 /// A blank line ends a server-sent event. EOF before `[DONE]` is a partial reply.
-fn read_event(
-    reader: &mut std::io::Take<impl BufRead>,
+async fn read_event(
+    reader: &mut Take<impl AsyncBufRead + Unpin>,
     line: &mut String,
     event: &mut String,
 ) -> Result<(), ProviderError> {
     event.clear();
     loop {
         line.clear();
-        if reader.read_line(line).map_err(HttpError::Read)? == 0 || reader.limit() == 0 {
+        if reader.read_line(line).await.map_err(HttpError::Read)? == 0 || reader.limit() == 0 {
             return Err(ProviderError::InvalidReply);
         }
         let line = line.trim_end_matches(['\r', '\n']);

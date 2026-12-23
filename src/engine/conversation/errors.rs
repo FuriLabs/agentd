@@ -40,6 +40,8 @@ pub enum ConversationError {
     },
     #[error("run cancelled")]
     Cancelled,
+    #[error("agent worker stopped")]
+    Worker(#[from] tokio::task::JoinError),
     #[error("turn ended without a saved reply")]
     MissingReply,
 }

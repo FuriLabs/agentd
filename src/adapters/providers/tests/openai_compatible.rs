@@ -5,8 +5,8 @@ use serde_json::json;
 
 use crate::tests::chat_server::serve_chat;
 
-#[test]
-fn openai_compatible_reply_is_saved_in_order() {
+#[tokio::test]
+async fn openai_compatible_reply_is_saved_in_order() {
     let (port, server) = serve_chat(
         "/api/v1/chat/completions",
         Some("Bearer test-token"),
@@ -18,12 +18,12 @@ fn openai_compatible_reply_is_saved_in_order() {
         OpenAiCompatibleProvider::try_new(&endpoint, "vendor/model", Some("test-token".into()))
             .unwrap();
 
-    super::assert_recorded_reply(provider, "Build a café menu.");
+    super::assert_recorded_reply(provider, "Build a café menu.").await;
     server.join().unwrap();
 }
 
-#[test]
-fn openai_compatible_posts_ordered_text_messages_with_bearer_auth() {
+#[tokio::test]
+async fn openai_compatible_posts_ordered_text_messages_with_bearer_auth() {
     let (port, server) = serve_chat(
         "/api/v1/chat/completions",
         Some("Bearer test-token"),
@@ -41,7 +41,7 @@ fn openai_compatible_posts_ordered_text_messages_with_bearer_auth() {
     ];
 
     assert_eq!(
-        provider.complete(&messages).unwrap(),
+        provider.complete(&messages).await.unwrap(),
         vec![ProviderReplyPart::Text("Hello again.".into())]
     );
     assert_eq!(
@@ -58,8 +58,8 @@ fn openai_compatible_posts_ordered_text_messages_with_bearer_auth() {
     );
 }
 
-#[test]
-fn openai_compatible_does_not_treat_error_envelopes_or_tools_as_text() {
+#[tokio::test]
+async fn openai_compatible_does_not_treat_error_envelopes_or_tools_as_text() {
     for (status, body, expected) in [
         ("401 Unauthorized", "{}", ProviderError::Rejected),
         (
@@ -85,7 +85,7 @@ fn openai_compatible_does_not_treat_error_envelopes_or_tools_as_text() {
             OpenAiCompatibleProvider::try_new(&endpoint, "vendor/model", None).unwrap();
         let prompt = Message::User(vec![UserPart::Text("Hello.".into())]);
 
-        let error = provider.complete(&[prompt]).unwrap_err();
+        let error = provider.complete(&[prompt]).await.unwrap_err();
         assert_eq!(error.to_string(), expected.to_string(), "{body}");
         server.join().unwrap();
     }

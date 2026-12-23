@@ -51,8 +51,10 @@ impl FakeProvider {
     }
 }
 
+#[async_trait::async_trait]
+
 impl Provider for FakeProvider {
-    fn complete(&mut self, _: &[Message]) -> Result<Vec<ProviderReplyPart>, ProviderError> {
+    async fn complete(&mut self, _: &[Message]) -> Result<Vec<ProviderReplyPart>, ProviderError> {
         self.calls.record();
         self.response.clone().map(|part| vec![part])
     }
@@ -87,7 +89,7 @@ where
         false
     }
 
-    fn append(&mut self, record: &HistoryRecord) -> Result<(), HistoryWriteError> {
+    async fn append(&mut self, record: &HistoryRecord) -> Result<(), HistoryWriteError> {
         (self.before_write)(record.entry())?;
         self.saved.push(record.entry().clone());
         Ok(())
@@ -116,8 +118,8 @@ fn failed(run_id: RunId, session_id: SessionId) -> HistoryEntry {
     HistoryEntry::Lifecycle(RunEvent::new(run_id, session_id, RunEventKind::Failed))
 }
 
-#[test]
-fn a_failed_prompt_write_stops_before_the_provider_and_releases_the_session() {
+#[tokio::test]
+async fn a_failed_prompt_write_stops_before_the_provider_and_releases_the_session() {
     let coordinator = RunCoordinator::default();
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
@@ -133,9 +135,11 @@ fn a_failed_prompt_write_stops_before_the_provider_and_releases_the_session() {
         saved: Vec::new(),
     };
     let mut chat = Conversation::new(session_id, history, Default::default());
-    let result = chat.send(&coordinator, run_id, input("Hello"), |_| {
-        Ok(Box::new(provider))
-    });
+    let result = chat
+        .send(&coordinator, run_id, input("Hello"), |_| {
+            Ok(Box::new(provider))
+        })
+        .await;
 
     assert!(matches!(
         result,
@@ -147,14 +151,18 @@ fn a_failed_prompt_write_stops_before_the_provider_and_releases_the_session() {
     ));
     assert_eq!(calls.count(), 0);
     assert_eq!(chat.storage.saved, [admitted(run_id, session_id)]);
-    let blocked = chat.send(&coordinator, RunId::new(10), input("Retry"), |_| {
-        panic!("must reopen before connecting")
-    });
+    let blocked = chat
+        .send(&coordinator, RunId::new(10), input("Retry"), |_| {
+            panic!("must reopen before connecting")
+        })
+        .await;
     assert!(matches!(blocked, Err(ConversationError::Closed)));
     let mut reopened = Conversation::new(session_id, chat.storage, Default::default());
-    let retry = reopened.send(&coordinator, RunId::new(10), input("New turn"), |_| {
-        Ok(Box::new(FakeProvider::default()))
-    });
+    let retry = reopened
+        .send(&coordinator, RunId::new(10), input("New turn"), |_| {
+            Ok(Box::new(FakeProvider::default()))
+        })
+        .await;
     assert!(matches!(
         retry,
         Err(ConversationError::History {
@@ -164,8 +172,8 @@ fn a_failed_prompt_write_stops_before_the_provider_and_releases_the_session() {
     ));
 }
 
-#[test]
-fn cancellation_before_the_provider_is_saved_and_skips_the_request() {
+#[tokio::test]
+async fn cancellation_before_the_provider_is_saved_and_skips_the_request() {
     let coordinator = RunCoordinator::default();
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
@@ -182,9 +190,11 @@ fn cancellation_before_the_provider_is_saved_and_skips_the_request() {
     };
 
     let mut chat = Conversation::new(session_id, history, Default::default());
-    let outcome = chat.send(&coordinator, run_id, input("Hello"), |_| {
-        Ok(Box::new(provider))
-    });
+    let outcome = chat
+        .send(&coordinator, run_id, input("Hello"), |_| {
+            Ok(Box::new(provider))
+        })
+        .await;
 
     assert!(matches!(outcome, Err(ConversationError::Cancelled)));
     assert_eq!(calls.count(), 0);
@@ -197,8 +207,8 @@ fn cancellation_before_the_provider_is_saved_and_skips_the_request() {
     );
 }
 
-#[test]
-fn a_failed_final_write_never_announces_completion() {
+#[tokio::test]
+async fn a_failed_final_write_never_announces_completion() {
     let (send, events) = std::sync::mpsc::channel();
     let coordinator = RunCoordinator::default().with_event_sink(move |event| {
         send.send(event.kind()).unwrap();
@@ -216,9 +226,11 @@ fn a_failed_final_write_never_announces_completion() {
         saved: Vec::new(),
     };
     let mut chat = Conversation::new(session, history, Default::default());
-    let result = chat.send(&coordinator, run, input("Hello"), |_| {
-        Ok(Box::new(FakeProvider::default()))
-    });
+    let result = chat
+        .send(&coordinator, run, input("Hello"), |_| {
+            Ok(Box::new(FakeProvider::default()))
+        })
+        .await;
 
     assert!(matches!(
         result,
@@ -237,8 +249,8 @@ fn a_failed_final_write_never_announces_completion() {
     );
 }
 
-#[test]
-fn a_failed_final_write_preserves_the_original_provider_error() {
+#[tokio::test]
+async fn a_failed_final_write_preserves_the_original_provider_error() {
     let coordinator = RunCoordinator::default();
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
@@ -258,9 +270,11 @@ fn a_failed_final_write_preserves_the_original_provider_error() {
     };
 
     let mut chat = Conversation::new(session_id, history, Default::default());
-    let result = chat.send(&coordinator, run_id, input("Hello"), |_| {
-        Ok(Box::new(provider))
-    });
+    let result = chat
+        .send(&coordinator, run_id, input("Hello"), |_| {
+            Ok(Box::new(provider))
+        })
+        .await;
 
     assert!(matches!(
         result,
@@ -272,8 +286,8 @@ fn a_failed_final_write_preserves_the_original_provider_error() {
     ));
 }
 
-#[test]
-fn a_text_only_turn_reports_a_provider_request_for_a_tool_as_failure() {
+#[tokio::test]
+async fn a_text_only_turn_reports_a_provider_request_for_a_tool_as_failure() {
     let coordinator = RunCoordinator::default();
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
@@ -284,9 +298,11 @@ fn a_text_only_turn_reports_a_provider_request_for_a_tool_as_failure() {
     };
 
     let mut chat = Conversation::new(session_id, history, Default::default());
-    let result = chat.send(&coordinator, run_id, input("Hello"), |_| {
-        Ok(Box::new(provider))
-    });
+    let result = chat
+        .send(&coordinator, run_id, input("Hello"), |_| {
+            Ok(Box::new(provider))
+        })
+        .await;
 
     assert!(matches!(
         result,
@@ -297,8 +313,8 @@ fn a_text_only_turn_reports_a_provider_request_for_a_tool_as_failure() {
     assert_eq!(chat.storage.saved.last(), Some(&failed(run_id, session_id)));
 }
 
-#[test]
-fn a_rejected_tool_write_preserves_the_storage_cause_and_blocks_execution() {
+#[tokio::test]
+async fn a_rejected_tool_write_preserves_the_storage_cause_and_blocks_execution() {
     use std::error::Error;
     use std::io;
 
@@ -325,6 +341,7 @@ fn a_rejected_tool_write_preserves_the_storage_cause_and_blocks_execution() {
         .send(&RunCoordinator::default(), RunId::new(9), turn, |_| {
             Ok(Box::new(FakeProvider::requesting_tool()))
         })
+        .await
         .unwrap_err();
 
     assert_eq!(tool_calls.count(), 0);
@@ -342,8 +359,8 @@ fn a_rejected_tool_write_preserves_the_storage_cause_and_blocks_execution() {
     assert_eq!(cause.kind(), io::ErrorKind::StorageFull);
 }
 
-#[test]
-fn failing_to_save_the_tool_request_prevents_tool_execution() {
+#[tokio::test]
+async fn failing_to_save_the_tool_request_prevents_tool_execution() {
     assert_tool_history_failure(
         HistoryStage::ToolRequest,
         |entry| {
@@ -356,11 +373,12 @@ fn failing_to_save_the_tool_request_prevents_tool_execution() {
             )
         },
         0,
-    );
+    )
+    .await;
 }
 
-#[test]
-fn failing_to_save_the_tool_result_prevents_the_final_provider_call() {
+#[tokio::test]
+async fn failing_to_save_the_tool_result_prevents_the_final_provider_call() {
     assert_tool_history_failure(
         HistoryStage::ToolResult,
         |entry| {
@@ -373,10 +391,11 @@ fn failing_to_save_the_tool_result_prevents_the_final_provider_call() {
             )
         },
         1,
-    );
+    )
+    .await;
 }
 
-fn assert_tool_history_failure(
+async fn assert_tool_history_failure(
     stage: HistoryStage,
     reject_entry: impl Fn(&HistoryEntry) -> bool + Sync,
     expected_tool_calls: usize,
@@ -402,9 +421,11 @@ fn assert_tool_history_failure(
     };
 
     let mut chat = Conversation::new(SessionId::new(8), history, Default::default());
-    let outcome = chat.send(&coordinator, RunId::new(9), turn, |_| {
-        Ok(Box::new(provider))
-    });
+    let outcome = chat
+        .send(&coordinator, RunId::new(9), turn, |_| {
+            Ok(Box::new(provider))
+        })
+        .await;
 
     assert!(matches!(outcome, Err(ConversationError::History {
             stage: actual,
@@ -417,8 +438,8 @@ fn assert_tool_history_failure(
     assert!(coordinator.live_runs().unwrap().is_empty());
 }
 
-#[test]
-fn cancellation_after_the_tool_result_is_saved_skips_the_final_provider_call() {
+#[tokio::test]
+async fn cancellation_after_the_tool_result_is_saved_skips_the_final_provider_call() {
     let coordinator = RunCoordinator::default();
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
@@ -442,7 +463,9 @@ fn cancellation_after_the_tool_result_is_saved_skips_the_final_provider_call() {
     };
 
     let mut chat = Conversation::new(session_id, history, Default::default());
-    let outcome = chat.send(&coordinator, run_id, turn, |_| Ok(Box::new(provider)));
+    let outcome = chat
+        .send(&coordinator, run_id, turn, |_| Ok(Box::new(provider)))
+        .await;
 
     assert!(matches!(outcome, Err(ConversationError::Cancelled)));
     assert_eq!(tool_calls.count(), 1);
@@ -453,8 +476,8 @@ fn cancellation_after_the_tool_result_is_saved_skips_the_final_provider_call() {
     ]));
 }
 
-#[test]
-fn a_second_tool_request_is_rejected_without_running_it() {
+#[tokio::test]
+async fn a_second_tool_request_is_rejected_without_running_it() {
     let coordinator = RunCoordinator::default();
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
@@ -466,7 +489,9 @@ fn a_second_tool_request_is_rejected_without_running_it() {
     };
 
     let mut chat = Conversation::new(session_id, history, Default::default());
-    let outcome = chat.send(&coordinator, run_id, turn, |_| Ok(Box::new(provider)));
+    let outcome = chat
+        .send(&coordinator, run_id, turn, |_| Ok(Box::new(provider)))
+        .await;
 
     assert!(matches!(
         outcome,

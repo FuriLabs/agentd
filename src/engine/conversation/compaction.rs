@@ -1,6 +1,6 @@
 //! Checkpoints describe completed text exchanges only. Application fields and the
 //! pending prompt are added separately, after compaction.
-use super::{Conversation, ConversationError, ConversationHistory, HistoryStage};
+use super::{Conversation, ConversationError, ConversationHistory, HistoryStage, connect_provider};
 use crate::configs::context::{
     COMPACT_AT, INSTRUCTIONS, KEEP_BYTES, MAX_BYTES, MAX_REPLAY_PAIRS, SUMMARY_BYTES,
     SUMMARY_PREFIX,
@@ -100,13 +100,13 @@ fn truncate_for_summary(text: &str, mut limit: usize) -> String {
 }
 
 impl<S: Journal> Conversation<S> {
-    pub fn compact(
+    pub async fn compact(
         &mut self,
         runs: &RunCoordinator,
         run: RunId,
         model: &str,
         share_history: bool,
-        connect: impl FnOnce(&str) -> Result<Box<dyn Provider>, ConnectionError>,
+        connect: impl FnOnce(&str) -> Result<Box<dyn Provider>, ConnectionError> + Send + 'static,
     ) -> Result<(), ConversationError> {
         if self.requires_reopen {
             return Err(ConversationError::Closed);
@@ -118,25 +118,30 @@ impl<S: Journal> Conversation<S> {
         if !self.history.has_new_exchanges() {
             return Ok(());
         }
-        let outcome = runs.run_scoped(self.id, run, |cancel| -> Result<_, ConversationError> {
-            let provider = connect(model);
-            if cancel.is_requested() {
-                return Ok(RunOutcome::Cancelled);
-            }
-            let mut provider = provider?;
-            self.summarize(run, provider.as_mut(), cancel)?;
-            if cancel.is_requested() {
-                return Ok(RunOutcome::Cancelled);
-            }
-            Ok(RunOutcome::Completed)
-        })?;
+        let model = model.to_owned();
+        let outcome = runs
+            .run_scoped(
+                self.id,
+                run,
+                async |cancel| -> Result<_, ConversationError> {
+                    let Some(mut provider) = connect_provider(model, connect, cancel).await? else {
+                        return Ok(RunOutcome::Cancelled);
+                    };
+                    self.summarize(run, provider.as_mut(), cancel).await?;
+                    if cancel.is_requested() {
+                        return Ok(RunOutcome::Cancelled);
+                    }
+                    Ok(RunOutcome::Completed)
+                },
+            )
+            .await?;
         if outcome != RunOutcome::Completed {
             return Err(ConversationError::Cancelled);
         }
         Ok(())
     }
 
-    pub(super) fn summarize(
+    pub(super) async fn summarize(
         &mut self,
         run: RunId,
         provider: &mut dyn Provider,
@@ -145,10 +150,11 @@ impl<S: Journal> Conversation<S> {
         if cancel.is_requested() {
             return Ok(());
         }
-        let reply = provider.complete(&self.history.summary_request())?;
-        if cancel.is_requested() {
+        let messages = self.history.summary_request();
+        let Some(reply) = cancel.until_cancelled(provider.complete(&messages)).await else {
             return Ok(());
-        }
+        };
+        let reply = reply?;
         let [ProviderReplyPart::Text(text)] = reply.as_slice() else {
             return Err(ProviderError::InvalidReply.into());
         };
@@ -164,6 +170,6 @@ impl<S: Journal> Conversation<S> {
                 .recent_count(KEEP_BYTES)
                 .min(MAX_REPLAY_PAIRS / 2),
         };
-        self.record(HistoryStage::Summary, checkpoint, None)
+        self.record(HistoryStage::Summary, checkpoint, None).await
     }
 }
