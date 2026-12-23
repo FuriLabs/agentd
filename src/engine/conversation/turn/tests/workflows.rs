@@ -1,6 +1,6 @@
 //! Application workflow tests.
 
-use crate::tests::history::{Records, admitted, conversation, finished, input};
+use crate::tests::history::{Records, admitted, connect_to, conversation, finished, input};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -53,9 +53,12 @@ async fn empty_provider_output_records_failure_instead_of_a_completed_exchange()
         let provider = FakeProvider::new([parts]);
         let mut chat = Conversation::new(session, Records::default(), Default::default());
         let result = chat
-            .send(&RunCoordinator::default(), run, input("Hello"), |_| {
-                Ok(Box::new(provider))
-            })
+            .send(
+                &RunCoordinator::default(),
+                run,
+                input("Hello"),
+                connect_to(provider),
+            )
             .await;
         assert!(result.is_err());
         assert_eq!(
@@ -84,9 +87,7 @@ async fn one_text_turn_is_saved_in_order() {
 
     let prompt = "Build a café menu.";
     let outcome = chat
-        .send(&coordinator, run_id, input(prompt), |_| {
-            Ok(Box::new(provider))
-        })
+        .send(&coordinator, run_id, input(prompt), connect_to(provider))
         .await;
     assert_eq!(outcome.unwrap(), "A short menu.");
     assert_eq!(
@@ -122,7 +123,7 @@ async fn a_follow_up_sends_selected_messages_without_saving_them_twice() {
             &coordinator,
             RunId::new(9),
             input("Build a café menu."),
-            |_| Ok(Box::new(FakeProvider::text("A short menu."))),
+            connect_to(FakeProvider::text("A short menu.")),
         )
         .await;
     assert_eq!(first_turn.unwrap(), "A short menu.");
@@ -134,7 +135,7 @@ async fn a_follow_up_sends_selected_messages_without_saving_them_twice() {
             &coordinator,
             RunId::new(10),
             input("What should it serve?"),
-            |_| Ok(Box::new(provider)),
+            connect_to(provider),
         )
         .await;
     assert_eq!(follow_up.unwrap(), "Tea and coffee.");
@@ -198,7 +199,7 @@ async fn one_tool_call_returns_its_saved_result_in_order() {
     let mut chat = Conversation::new(session_id, Records::default(), Default::default());
 
     let outcome = chat
-        .send(&coordinator, run_id, turn, |_| Ok(Box::new(provider)))
+        .send(&coordinator, run_id, turn, connect_to(provider))
         .await;
 
     assert_eq!(outcome.unwrap(), "Two.");

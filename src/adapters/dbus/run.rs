@@ -319,20 +319,16 @@ impl Chat {
             }
             state.account.clone()
         };
-        let state = Arc::clone(&self.state);
-        let runs = Arc::clone(&self.runs);
-        let client = self.client.clone();
-        let connect_account = self.connect;
-        let connect = move |model: &str| {
+        let connect = async |model: &str| {
             // Cancellation may have arrived between submission and run admission.
-            if state
-                .lock()
+            if self
+                .lock_state()
                 .is_ok_and(|state| matches!(state.phase, RunPhase::Cancelling))
             {
-                let _ = runs.request_cancel(id);
+                let _ = self.runs.request_cancel(id);
                 return Err(ProviderError::Unavailable.into());
             }
-            let inner = connect_account(client, account.as_deref(), model)?;
+            let inner = (self.connect)(self.client.clone(), account.as_deref(), model).await?;
             Ok(Box::new(ObservedProvider { inner, events }) as Box<dyn Provider>)
         };
         let result = match input {

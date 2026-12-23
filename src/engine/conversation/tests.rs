@@ -9,7 +9,7 @@ use crate::core::runs::{RunEvent, RunEventKind};
 use crate::engine::ports::history::HistoryWriteError;
 use crate::engine::ports::provider::ConnectionError;
 use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart};
-use crate::tests::history::{admitted, conversation, finished, input};
+use crate::tests::history::{admitted, connect_to, conversation, finished, input};
 
 struct Ephemeral;
 
@@ -23,13 +23,31 @@ impl Journal for Ephemeral {
 }
 
 #[tokio::test]
+async fn cancellation_interrupts_credential_lookup_before_recording_a_turn() {
+    let runs = RunCoordinator::default();
+    let run = RunId::new(1);
+    let mut session =
+        Conversation::new(SessionId::new(8), Ephemeral, ConversationHistory::default());
+    let request = session.send(&runs, run, input("hello"), async |_| {
+        assert!(runs.request_cancel(run).unwrap());
+        std::future::pending().await
+    });
+    let result = tokio::time::timeout(std::time::Duration::from_secs(1), request)
+        .await
+        .expect("cancellation waited for credential lookup");
+    assert!(matches!(result, Err(ConversationError::Cancelled)));
+    assert_eq!(session.history.sequence, 0);
+    assert!(runs.live_runs().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn connection_failure_releases_admission_without_recording_a_turn() {
     let runs = RunCoordinator::default();
     let mut session =
         Conversation::new(SessionId::new(8), Ephemeral, ConversationHistory::default());
     for id in [1, 2] {
         let result = session
-            .send(&runs, RunId::new(id), input("Hello"), |_| {
+            .send(&runs, RunId::new(id), input("Hello"), async |_| {
                 Err(ConnectionError::NoSelection)
             })
             .await;
@@ -48,7 +66,7 @@ async fn a_busy_session_is_rejected_before_credential_lookup() {
     let mut session = Conversation::new(id, Ephemeral, ConversationHistory::default());
     runs.run_scoped(id, RunId::new(1), async |_| {
         let result = session
-            .send(&runs, RunId::new(2), input("second"), |_| {
+            .send(&runs, RunId::new(2), input("second"), async |_| {
                 panic!("rejected request looked up credentials")
             })
             .await;
@@ -189,9 +207,12 @@ async fn automatic_compaction_keeps_recent_pairs_and_separates_pending_input() {
         ContextField::try_new(ContextLifetime::Turn, "Document".into(), "Private".into()).unwrap(),
     );
     let reply = conversation
-        .send(&RunCoordinator::default(), RunId::new(3), request, |_| {
-            Ok(Box::new(Model(0)))
-        })
+        .send(
+            &RunCoordinator::default(),
+            RunId::new(3),
+            request,
+            connect_to(Model(0)),
+        )
         .await
         .unwrap();
     assert_eq!(reply, "Finished");
@@ -250,7 +271,7 @@ async fn unacknowledged_checkpoint_blocks_followup_without_replacing_history() {
     let mut conversation = Conversation::new(SessionId::new(8), FailingJournal, history);
     let runs = RunCoordinator::default();
     let result = conversation
-        .compact(&runs, RunId::new(2), "test", true, |_| Ok(Box::new(Model)))
+        .compact(&runs, RunId::new(2), "test", true, connect_to(Model))
         .await;
     assert!(matches!(
         result,
@@ -266,7 +287,7 @@ async fn unacknowledged_checkpoint_blocks_followup_without_replacing_history() {
     );
     assert!(matches!(
         conversation
-            .send(&runs, RunId::new(3), input("next"), |_| panic!(
+            .send(&runs, RunId::new(3), input("next"), async |_| panic!(
                 "requires_reopen"
             ))
             .await,
@@ -310,7 +331,7 @@ async fn failed_compaction_leaves_completed_history_available_for_retry() {
             RunId::new(2),
             "test",
             true,
-            |_| Err(crate::engine::ports::provider::ConnectionError::NoSelection),
+            async |_| Err(crate::engine::ports::provider::ConnectionError::NoSelection),
         )
         .await;
     assert!(matches!(

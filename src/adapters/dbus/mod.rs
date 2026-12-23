@@ -28,7 +28,12 @@ use std::sync::Arc;
 use zbus::{Connection, OwnedFd, OwnedObjectPath, connection::Builder, fdo, message::Header};
 
 type Connect =
-    fn(ChatClient, Option<&ProviderAccount>, &str) -> Result<Box<dyn Provider>, ConnectionError>;
+    for<'a> fn(
+        ChatClient,
+        Option<&'a ProviderAccount>,
+        &'a str,
+    )
+        -> futures_util::future::BoxFuture<'a, Result<Box<dyn Provider>, ConnectionError>>;
 
 pub(crate) struct Agent {
     registry: Arc<ChatRegistry>,

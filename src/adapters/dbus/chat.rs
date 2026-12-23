@@ -159,12 +159,7 @@ impl Chat {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<bool> {
         let _reservation = self.reserve_conversation(&header)?;
-        let credentials = self.credentials.clone();
-        let Some(account) =
-            tokio::task::spawn_blocking(move || credentials.lookup(&endpoint, &profile))
-                .await
-                .map_err(AgentError::from)??
-        else {
+        let Some(account) = self.credentials.lookup(&endpoint, &profile).await? else {
             return Ok(false);
         };
         let account = Arc::new(account);

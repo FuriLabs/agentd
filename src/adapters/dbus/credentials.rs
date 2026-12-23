@@ -9,7 +9,7 @@ use rustix::fs::{SealFlags, fcntl_get_seals};
 use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
-use std::sync::Mutex;
+use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 #[derive(Default)]
@@ -19,54 +19,64 @@ pub(super) struct Credentials {
 }
 
 impl Credentials {
-    pub(super) fn lookup(
+    pub(super) async fn lookup(
         &self,
         endpoint: &str,
         profile: &str,
     ) -> Result<Option<ProviderAccount>, AgentError> {
         let account = ProviderAccount::new(endpoint, profile)?;
-        let _guard = self.provisioning.lock()?;
-        let present = Keyring::connect()?.contains(&account)?;
+        let _guard = self.provisioning.lock().await;
+        let present = Keyring::connect().await?.contains(&account).await?;
         Ok(present.then_some(account))
     }
 
-    pub(super) fn store_new_key(
+    pub(super) async fn store_new_key(
         &self,
         endpoint: &str,
         profile: &str,
         fd: OwnedFd,
     ) -> Result<bool, AgentError> {
-        let token = Self::read_sealed_api_key(fd)?;
+        let token = Self::read_sealed_api_key(fd).await?;
         let account = ProviderAccount::new(endpoint, profile)?;
         // Serialize the keyring's existence check and creation across clients.
-        let _guard = self.provisioning.lock()?;
-        match Keyring::connect()?.store(&account, token) {
+        let _guard = self.provisioning.lock().await;
+        match Keyring::connect().await?.store(&account, token).await {
             Ok(()) => Ok(true),
             Err(KeyringError::AlreadyStored) => Ok(false),
             Err(error) => Err(error.into()),
         }
     }
 
-    pub(super) fn change_key(
+    pub(super) async fn change_key(
         &self,
         endpoint: &str,
         profile: &str,
         current: OwnedFd,
         replacement: Option<OwnedFd>,
     ) -> Result<bool, AgentError> {
-        let current = Self::read_sealed_api_key(current)?;
-        let replacement = replacement.map(Self::read_sealed_api_key).transpose()?;
+        let current = Self::read_sealed_api_key(current).await?;
+        let replacement = match replacement {
+            Some(fd) => Some(Self::read_sealed_api_key(fd).await?),
+            None => None,
+        };
         let account = ProviderAccount::new(endpoint, profile)?;
-        let _guard = self.provisioning.lock()?;
-        match Keyring::connect()?.change_key(&account, current, replacement) {
+        let _guard = self.provisioning.lock().await;
+        match Keyring::connect()
+            .await?
+            .change_key(&account, current, replacement)
+            .await
+        {
             Ok(()) => Ok(true),
             Err(KeyringError::Missing | KeyringError::WrongKey) => Ok(false),
             Err(error) => Err(error.into()),
         }
     }
 
-    fn read_sealed_api_key(fd: OwnedFd) -> Result<Zeroizing<Vec<u8>>, AgentError> {
-        let file = File::from(fd);
+    async fn read_sealed_api_key(fd: OwnedFd) -> Result<Zeroizing<Vec<u8>>, AgentError> {
+        tokio::task::spawn_blocking(move || Self::read_key_file(File::from(fd))).await?
+    }
+
+    fn read_key_file(file: File) -> Result<Zeroizing<Vec<u8>>, AgentError> {
         let seals = fcntl_get_seals(&file).map_err(|_| AgentError::InvalidCredential)?;
         if !seals.contains(SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK) {
             return Err(AgentError::InvalidCredential);

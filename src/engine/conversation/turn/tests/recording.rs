@@ -7,7 +7,7 @@ use crate::engine::ports::history::{HistoryWriteError, Journal};
 use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart};
 use crate::engine::ports::tools::ToolExecutor;
 use crate::engine::runs::{RunCoordinator, RunEvent, RunEventKind, RunId, RunOutcome, SessionId};
-use crate::tests::history::{admitted, finished, input};
+use crate::tests::history::{admitted, connect_to, finished, input};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -136,9 +136,7 @@ async fn a_failed_prompt_write_stops_before_the_provider_and_releases_the_sessio
     };
     let mut chat = Conversation::new(session_id, history, Default::default());
     let result = chat
-        .send(&coordinator, run_id, input("Hello"), |_| {
-            Ok(Box::new(provider))
-        })
+        .send(&coordinator, run_id, input("Hello"), connect_to(provider))
         .await;
 
     assert!(matches!(
@@ -152,16 +150,19 @@ async fn a_failed_prompt_write_stops_before_the_provider_and_releases_the_sessio
     assert_eq!(calls.count(), 0);
     assert_eq!(chat.storage.saved, [admitted(run_id, session_id)]);
     let blocked = chat
-        .send(&coordinator, RunId::new(10), input("Retry"), |_| {
+        .send(&coordinator, RunId::new(10), input("Retry"), async |_| {
             panic!("must reopen before connecting")
         })
         .await;
     assert!(matches!(blocked, Err(ConversationError::Closed)));
     let mut reopened = Conversation::new(session_id, chat.storage, Default::default());
     let retry = reopened
-        .send(&coordinator, RunId::new(10), input("New turn"), |_| {
-            Ok(Box::new(FakeProvider::default()))
-        })
+        .send(
+            &coordinator,
+            RunId::new(10),
+            input("New turn"),
+            connect_to(FakeProvider::default()),
+        )
         .await;
     assert!(matches!(
         retry,
@@ -191,9 +192,7 @@ async fn cancellation_before_the_provider_is_saved_and_skips_the_request() {
 
     let mut chat = Conversation::new(session_id, history, Default::default());
     let outcome = chat
-        .send(&coordinator, run_id, input("Hello"), |_| {
-            Ok(Box::new(provider))
-        })
+        .send(&coordinator, run_id, input("Hello"), connect_to(provider))
         .await;
 
     assert!(matches!(outcome, Err(ConversationError::Cancelled)));
@@ -227,9 +226,12 @@ async fn a_failed_final_write_never_announces_completion() {
     };
     let mut chat = Conversation::new(session, history, Default::default());
     let result = chat
-        .send(&coordinator, run, input("Hello"), |_| {
-            Ok(Box::new(FakeProvider::default()))
-        })
+        .send(
+            &coordinator,
+            run,
+            input("Hello"),
+            connect_to(FakeProvider::default()),
+        )
         .await;
 
     assert!(matches!(
@@ -271,9 +273,7 @@ async fn a_failed_final_write_preserves_the_original_provider_error() {
 
     let mut chat = Conversation::new(session_id, history, Default::default());
     let result = chat
-        .send(&coordinator, run_id, input("Hello"), |_| {
-            Ok(Box::new(provider))
-        })
+        .send(&coordinator, run_id, input("Hello"), connect_to(provider))
         .await;
 
     assert!(matches!(
@@ -299,9 +299,7 @@ async fn a_text_only_turn_reports_a_provider_request_for_a_tool_as_failure() {
 
     let mut chat = Conversation::new(session_id, history, Default::default());
     let result = chat
-        .send(&coordinator, run_id, input("Hello"), |_| {
-            Ok(Box::new(provider))
-        })
+        .send(&coordinator, run_id, input("Hello"), connect_to(provider))
         .await;
 
     assert!(matches!(
@@ -338,9 +336,12 @@ async fn a_rejected_tool_write_preserves_the_storage_cause_and_blocks_execution(
     let mut chat = Conversation::new(SessionId::new(8), history, Default::default());
     let (turn, tool_calls) = counting_turn();
     let error = chat
-        .send(&RunCoordinator::default(), RunId::new(9), turn, |_| {
-            Ok(Box::new(FakeProvider::requesting_tool()))
-        })
+        .send(
+            &RunCoordinator::default(),
+            RunId::new(9),
+            turn,
+            connect_to(FakeProvider::requesting_tool()),
+        )
         .await
         .unwrap_err();
 
@@ -422,9 +423,7 @@ async fn assert_tool_history_failure(
 
     let mut chat = Conversation::new(SessionId::new(8), history, Default::default());
     let outcome = chat
-        .send(&coordinator, RunId::new(9), turn, |_| {
-            Ok(Box::new(provider))
-        })
+        .send(&coordinator, RunId::new(9), turn, connect_to(provider))
         .await;
 
     assert!(matches!(outcome, Err(ConversationError::History {
@@ -464,7 +463,7 @@ async fn cancellation_after_the_tool_result_is_saved_skips_the_final_provider_ca
 
     let mut chat = Conversation::new(session_id, history, Default::default());
     let outcome = chat
-        .send(&coordinator, run_id, turn, |_| Ok(Box::new(provider)))
+        .send(&coordinator, run_id, turn, connect_to(provider))
         .await;
 
     assert!(matches!(outcome, Err(ConversationError::Cancelled)));
@@ -490,7 +489,7 @@ async fn a_second_tool_request_is_rejected_without_running_it() {
 
     let mut chat = Conversation::new(session_id, history, Default::default());
     let outcome = chat
-        .send(&coordinator, run_id, turn, |_| Ok(Box::new(provider)))
+        .send(&coordinator, run_id, turn, connect_to(provider))
         .await;
 
     assert!(matches!(

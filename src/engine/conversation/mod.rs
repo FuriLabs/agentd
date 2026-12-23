@@ -27,15 +27,11 @@ type Fields = BTreeMap<String, String>;
 pub(crate) type TakeAmendment = Box<dyn FnOnce() -> Option<String> + Send>;
 
 async fn connect_provider(
-    model: String,
-    connect: impl FnOnce(&str) -> Result<Box<dyn Provider>, ConnectionError> + Send + 'static,
+    model: &str,
+    connect: impl AsyncFnOnce(&str) -> Result<Box<dyn Provider>, ConnectionError>,
     cancel: &RunCancellation<'_>,
 ) -> Result<Option<Box<dyn Provider>>, ConversationError> {
-    let provider = tokio::task::spawn_blocking(move || connect(&model)).await?;
-    if cancel.is_requested() {
-        return Ok(None);
-    }
-    Ok(Some(provider?))
+    Ok(cancel.until_cancelled(connect(model)).await.transpose()?)
 }
 
 pub struct Conversation<S> {
@@ -115,7 +111,7 @@ impl<S: Journal> Conversation<S> {
         runs: &RunCoordinator,
         run: RunId,
         input: TurnInput,
-        connect: impl FnOnce(&str) -> Result<Box<dyn Provider>, ConnectionError> + Send + 'static,
+        connect: impl AsyncFnOnce(&str) -> Result<Box<dyn Provider>, ConnectionError>,
     ) -> Result<String, ConversationError> {
         if self.requires_reopen {
             return Err(ConversationError::Closed);
@@ -123,7 +119,7 @@ impl<S: Journal> Conversation<S> {
         let mut context = self.prepare(&input)?;
         let outcome = runs
             .run_scoped(self.id, run, async |cancel| {
-                let Some(mut provider) = connect_provider(input.model, connect, cancel).await?
+                let Some(mut provider) = connect_provider(&input.model, connect, cancel).await?
                 else {
                     return Ok(RunOutcome::Cancelled);
                 };

@@ -12,7 +12,7 @@ use crate::core::tools::Tool;
 use crate::engine::conversation::Conversation;
 use crate::engine::ports::provider::{ConnectionError, Provider, ProviderError};
 use crate::engine::runs::{RunCoordinator, RunId, RunOutcome, SessionId};
-use crate::tests::history::{admitted, conversation, finished, input};
+use crate::tests::history::{admitted, connect_to, conversation, finished, input};
 use crate::tests::{chat_server::serve_tool_turn, history::Records, workspace::TestWorkspace};
 use serde_json::json;
 use std::fs::{self, File};
@@ -189,9 +189,12 @@ async fn read_notes(
     let mut turn = input("Read notes");
     turn.tools = Some(Box::new(workspace));
     let reply = chat
-        .send(&RunCoordinator::default(), RunId::new(2), turn, |_| {
-            Ok(provider)
-        })
+        .send(
+            &RunCoordinator::default(),
+            RunId::new(2),
+            turn,
+            async |_| Ok(provider),
+        )
         .await
         .unwrap();
     assert_eq!(reply, "Found it");
@@ -216,9 +219,12 @@ async fn assert_recorded_reply(provider: impl Provider + 'static, prompt: &str) 
     let mut chat = Conversation::new(session_id, Records::default(), Default::default());
 
     let reply = chat
-        .send(&RunCoordinator::default(), run_id, input(prompt), |_| {
-            Ok(Box::new(provider))
-        })
+        .send(
+            &RunCoordinator::default(),
+            run_id,
+            input(prompt),
+            connect_to(provider),
+        )
         .await
         .unwrap();
     assert_eq!(reply, "A short menu.");

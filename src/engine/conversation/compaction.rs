@@ -106,7 +106,7 @@ impl<S: Journal> Conversation<S> {
         run: RunId,
         model: &str,
         share_history: bool,
-        connect: impl FnOnce(&str) -> Result<Box<dyn Provider>, ConnectionError> + Send + 'static,
+        connect: impl AsyncFnOnce(&str) -> Result<Box<dyn Provider>, ConnectionError>,
     ) -> Result<(), ConversationError> {
         if self.requires_reopen {
             return Err(ConversationError::Closed);
@@ -118,7 +118,6 @@ impl<S: Journal> Conversation<S> {
         if !self.history.has_new_exchanges() {
             return Ok(());
         }
-        let model = model.to_owned();
         let outcome = runs
             .run_scoped(
                 self.id,

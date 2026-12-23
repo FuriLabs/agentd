@@ -51,12 +51,12 @@ impl ProviderAccount {
     }
 
     /// Open credentials only after run admission.
-    pub(crate) fn connect(
+    pub(crate) async fn connect(
         &self,
         client: ChatClient,
         model: &str,
     ) -> Result<Box<dyn Provider>, ConnectionError> {
-        let token = Keyring::connect()?.load(self)?;
+        let token = Keyring::connect().await?.load(self).await?;
         Ok(Box::new(OpenAiCompatibleProvider::build(
             client,
             self.endpoint.clone(),

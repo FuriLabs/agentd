@@ -15,9 +15,12 @@ fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
 
     let agent = match adapters::dbus::Agent::try_new(|client, account, model| {
-        account
-            .ok_or(ConnectionError::NoSelection)?
-            .connect(client, model)
+        Box::pin(async move {
+            account
+                .ok_or(ConnectionError::NoSelection)?
+                .connect(client, model)
+                .await
+        })
     }) {
         Ok(agent) => agent,
         Err(error) => {

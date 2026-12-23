@@ -450,12 +450,15 @@ fn with_agent(test: impl AsyncFnOnce(Client)) {
         .unwrap()
         .unwrap();
     let agent = Agent::try_new(|client, _, port| {
-        Ok(Box::new(OpenAiCompatibleProvider::build(
-            client,
-            format!("http://127.0.0.1:{port}/chat").parse().unwrap(),
-            "model".into(),
-            None,
-        )?))
+        Box::pin(async move {
+            Ok(Box::new(OpenAiCompatibleProvider::build(
+                client,
+                format!("http://127.0.0.1:{port}/chat").parse().unwrap(),
+                "model".into(),
+                None,
+            )?)
+                as Box<dyn crate::engine::ports::provider::Provider>)
+        })
     })
     .unwrap();
     tokio::runtime::Builder::new_current_thread()
