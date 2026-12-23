@@ -296,20 +296,19 @@ impl Chat {
     }
 
     #[zbus(out_args("history"))]
-    async fn export(&self, #[zbus(header)] header: Header<'_>) -> fdo::Result<Vec<u8>> {
+    async fn export(&self, #[zbus(header)] header: Header<'_>) -> fdo::Result<OwnedFd> {
         let conversation = self.reserve_conversation(&header)?;
-        Ok(
-            tokio::task::spawn_blocking(move || conversation.storage.export())
-                .await
-                .map_err(AgentError::from)?
-                .map_err(AgentError::Storage)?,
-        )
+        let history = tokio::task::spawn_blocking(move || conversation.storage.export())
+            .await
+            .map_err(AgentError::from)?
+            .map_err(AgentError::Storage)?;
+        Ok(history.into())
     }
 
     #[zbus(out_args("success"))]
     async fn import(
         &self,
-        history: Vec<u8>,
+        history: OwnedFd,
         #[zbus(header)] header: Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<bool> {
@@ -317,7 +316,7 @@ impl Chat {
         let chat = self.clone();
         let bytes = tokio::task::spawn_blocking(move || {
             conversation
-                .import_history(&history)
+                .import_history(history.into())
                 .map_err(AgentError::Storage)?;
             let bytes = conversation.context_bytes();
             chat.lock_state()?.context_bytes = bytes;

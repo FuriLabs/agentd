@@ -72,6 +72,7 @@ impl From<AgentError> for fdo::Error {
         ErrorReport::log("Agentd", &message, &error);
         match error {
             AgentError::InvalidCredential
+            | AgentError::Storage(StorageError::InvalidSnapshot)
             | AgentError::InvalidWorkspace(_)
             | AgentError::InvalidDirectory
             | AgentError::InvalidInput

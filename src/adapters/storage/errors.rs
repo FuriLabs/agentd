@@ -10,6 +10,8 @@ pub enum StorageError {
     Io(#[source] TracedError),
     #[error("expected a regular transcript with a single link")]
     InvalidFile,
+    #[error("expected a sealed history descriptor")]
+    InvalidSnapshot,
     #[error("session transcript is locked")]
     Busy,
     #[error("session transfer or memory storage exceeds 8 MiB")]

@@ -6,13 +6,13 @@ mod tests;
 mod wire;
 
 use std::fs::File;
-use std::io::{BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::sync::Arc;
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 
-use rustix::fs::{self, FlockOperation, Mode, OFlags};
+use rustix::fs::{self, FlockOperation, MemfdFlags, Mode, OFlags, SealFlags};
 use rustix::io::Errno;
 
 use crate::configs::storage::{HISTORY_FILE, LINE_LIMIT, TRANSFER_LIMIT};
@@ -23,6 +23,41 @@ use crate::engine::ports::history::{HistoryWriteError, Journal};
 pub use errors::{StorageError, TranscriptError};
 use reader::TranscriptReader;
 use wire::RecordEnvelope;
+
+const HISTORY_SEALS: SealFlags = SealFlags::WRITE
+    .union(SealFlags::GROW)
+    .union(SealFlags::SHRINK);
+
+// The sender can change a shared file offset even after sealing the file.
+struct SnapshotReader<'a> {
+    file: &'a File,
+    offset: usize,
+    size: usize,
+}
+
+impl<'a> SnapshotReader<'a> {
+    fn new(file: &'a File) -> Result<Self, StorageError> {
+        let size = file.metadata()?.len();
+        if size > TRANSFER_LIMIT as u64 {
+            return Err(StorageError::TooLarge);
+        }
+        Ok(Self {
+            file,
+            offset: 0,
+            size: size as usize,
+        })
+    }
+}
+
+impl Read for SnapshotReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let len = buffer.len().min(self.size - self.offset);
+        self.file
+            .read_exact_at(&mut buffer[..len], self.offset as u64)?;
+        self.offset += len;
+        Ok(len)
+    }
+}
 
 pub enum Transcript {
     Memory(Vec<u8>),
@@ -88,19 +123,22 @@ impl Transcript {
         }
     }
 
-    pub fn export(&self) -> Result<Vec<u8>, StorageError> {
+    pub fn export(&self) -> Result<OwnedFd, StorageError> {
+        let fd = fs::memfd_create(
+            "agentd-history",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )
+        .map_err(io::Error::from)?;
+        let mut snapshot = File::from(fd);
         match self {
-            Self::Memory(bytes) => Ok(bytes.clone()),
+            Self::Memory(bytes) => snapshot.write_all(bytes)?,
             Self::File(file) => {
-                let size = file.metadata()?.len();
-                if size > TRANSFER_LIMIT as u64 {
-                    return Err(StorageError::TooLarge);
-                }
-                let mut bytes = vec![0; size as usize];
-                file.read_exact_at(&mut bytes, 0)?;
-                Ok(bytes)
+                io::copy(&mut SnapshotReader::new(file)?, &mut snapshot)?;
             }
         }
+        snapshot.rewind()?;
+        fs::fcntl_add_seals(&snapshot, HISTORY_SEALS | SealFlags::SEAL).map_err(io::Error::from)?;
+        Ok(snapshot.into())
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), StorageError> {
@@ -147,16 +185,18 @@ impl Journal for Transcript {
 }
 
 impl Conversation<Transcript> {
-    pub fn import_history(&mut self, bytes: &[u8]) -> Result<(), StorageError> {
-        if bytes.len() > TRANSFER_LIMIT {
-            return Err(StorageError::TooLarge);
+    pub fn import_history(&mut self, fd: OwnedFd) -> Result<(), StorageError> {
+        let snapshot = File::from(fd);
+        if !fs::fcntl_get_seals(&snapshot).is_ok_and(|seals| seals.contains(HISTORY_SEALS)) {
+            return Err(StorageError::InvalidSnapshot);
         }
+        let reader = SnapshotReader::new(&snapshot)?;
         if !self.storage.is_empty()? {
             return Err(StorageError::NotEmpty);
         }
         let mut history = ConversationHistory::default();
         let mut canonical = Vec::new();
-        for record in TranscriptReader::new(bytes, self.session_id(), LINE_LIMIT) {
+        for record in TranscriptReader::new(BufReader::new(reader), self.session_id(), LINE_LIMIT) {
             let record = record?;
             let line = RecordEnvelope::encode(&record, LINE_LIMIT)?;
             if canonical.len() + line.len() > TRANSFER_LIMIT {

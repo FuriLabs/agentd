@@ -1,8 +1,9 @@
 //! Exercise agentd on a private bus with a local HTTP provider.
 
+use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use serde_json::json;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
 use tokio::net::TcpListener;
@@ -571,12 +572,19 @@ impl Client {
         );
     }
 
-    async fn export(&self) -> zbus::Result<Vec<u8>> {
-        self.chat().await.call("Export", &()).await
+    async fn export_file(&self) -> zbus::Result<File> {
+        let fd: zbus::OwnedFd = self.chat().await.call("Export", &()).await?;
+        Ok(File::from(std::os::fd::OwnedFd::from(fd)))
     }
 
-    async fn import(&self, bytes: &[u8]) -> zbus::Result<bool> {
-        self.chat().await.call("Import", &(bytes,)).await
+    async fn export(&self) -> zbus::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.export_file().await?.read_to_end(&mut bytes).unwrap();
+        Ok(bytes)
+    }
+
+    async fn import(&self, file: &File) -> zbus::Result<bool> {
+        self.chat().await.call("Import", &(Fd::from(file),)).await
     }
 
     async fn send(
@@ -750,25 +758,65 @@ fn only_persistent_context_survives_export_and_reopening() {
     });
 }
 
+fn history_file() -> File {
+    memfd_create(
+        "test-history",
+        MemfdFlags::ALLOW_SEALING | MemfdFlags::CLOEXEC,
+    )
+    .unwrap()
+    .into()
+}
+
+fn seal_history(file: &File) {
+    fcntl_add_seals(file, SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK).unwrap();
+}
+
+#[test]
+fn import_rejects_unsealed_and_oversized_history() {
+    with_agent(async |client| {
+        client.open(None).await;
+        let file = history_file();
+        let error = client.import(&file).await.unwrap_err();
+        assert!(
+            matches!(dbus_error(error), fdo::Error::InvalidArgs(message) if message.contains("sealed"))
+        );
+        file.set_len(crate::configs::storage::TRANSFER_LIMIT as u64 + 1)
+            .unwrap();
+        seal_history(&file);
+        let error = client.import(&file).await.unwrap_err();
+        assert!(error.to_string().contains("8 MiB"), "{error}");
+        assert!(client.export().await.unwrap().is_empty());
+    });
+}
+
 #[test]
 fn import_requires_complete_records_and_an_empty_session() {
     with_agent(async |client| {
         client.open(None).await;
         client.draft(false, &[]).await;
-        let export = client.export().await.unwrap();
+        let mut snapshot = client.export_file().await.unwrap();
+        let mut export = Vec::new();
+        snapshot.read_to_end(&mut export).unwrap();
+        assert!(!export.is_empty());
+        assert!(snapshot.write_all(b"change").is_err());
         client.close().await;
         client.open(None).await;
 
-        let truncated = export.strip_suffix(b"\n").unwrap();
-        let error = client.import(truncated).await.unwrap_err();
+        let mut truncated = history_file();
+        truncated
+            .write_all(export.strip_suffix(b"\n").unwrap())
+            .unwrap();
+        seal_history(&truncated);
+        let error = client.import(&truncated).await.unwrap_err();
         assert!(
             error.to_string().contains("last record is incomplete"),
             "{error}"
         );
         assert!(client.export().await.unwrap().is_empty());
 
-        client.import(&export).await.unwrap();
-        let error = client.import(&export).await.unwrap_err();
+        // The caller has already read the descriptor to EOF.
+        assert!(client.import(&snapshot).await.unwrap());
+        let error = client.import(&snapshot).await.unwrap_err();
         assert!(
             error.to_string().contains("requires an empty session"),
             "{error}"
