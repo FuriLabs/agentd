@@ -1,7 +1,7 @@
 //! Record each action before starting the next one. A failed write stops the turn.
 use super::{Conversation, ConversationError, HistoryStage, PreparedContext, TakeAmendment};
 use crate::core::conversation::{
-    AssistantPart, Message, ToolCallId, ToolRequest, ToolResult, UserPart,
+    AssistantPart, Message, ToolCallId, ToolOutcome, ToolRequest, ToolResult, UserPart,
 };
 use crate::core::history::HistoryEntry;
 use crate::engine::ports::history::Journal;
@@ -14,7 +14,7 @@ pub(super) struct Turn<'a, S> {
     conversation: &'a mut Conversation<S>,
     run_id: RunId,
     provider: &'a mut dyn Provider,
-    tool: Option<(ToolCallId, Box<dyn ToolExecutor + Send>)>,
+    tool: Option<(ToolCallId, Box<dyn ToolExecutor>)>,
     take_amendment: Option<TakeAmendment>,
 }
 
@@ -35,7 +35,7 @@ impl<'a, S: Journal> Turn<'a, S> {
 
     pub(super) fn with_options(
         mut self,
-        tools: Option<Box<dyn ToolExecutor + Send>>,
+        tools: Option<Box<dyn ToolExecutor>>,
         take_amendment: Option<TakeAmendment>,
     ) -> Self {
         self.take_amendment = take_amendment;
@@ -136,7 +136,7 @@ impl<'a, S: Journal> Turn<'a, S> {
         &mut self,
         parts: &[AssistantPart],
         request: &ToolRequest,
-        mut executor: Box<dyn ToolExecutor + Send>,
+        mut executor: Box<dyn ToolExecutor>,
         cancel: &RunCancellation<'_>,
     ) -> Result<Option<Message>, ConversationError> {
         self.record_message(
@@ -148,11 +148,15 @@ impl<'a, S: Journal> Turn<'a, S> {
         if cancel.is_requested() {
             return Ok(None);
         }
-        let request = request.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            Message::ToolResult(ToolResult::new(request.id(), executor.execute(&request)))
-        })
-        .await?;
+        let outcome = match executor.authorize(request).await {
+            Err(error) => ToolOutcome::Failed(error.to_string()),
+            Ok(()) if cancel.is_requested() => ToolOutcome::Failed("cancelled".into()),
+            Ok(()) => {
+                let request = request.clone();
+                tokio::task::spawn_blocking(move || executor.execute(&request)).await?
+            }
+        };
+        let result = Message::ToolResult(ToolResult::new(request.id(), outcome));
         self.record_message(HistoryStage::ToolResult, result.clone(), None)
             .await?;
         Ok(Some(result))

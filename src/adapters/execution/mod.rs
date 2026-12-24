@@ -7,5 +7,6 @@ pub mod sandbox;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceAccess {
     ReadOnly,
+    CreateOnly,
     ReadWrite,
 }

@@ -120,6 +120,39 @@ fn workspace_lists_and_pages_granted_text() {
 }
 
 #[test]
+fn create_only_grant_cannot_read_edit_or_overwrite() {
+    let root = TestWorkspace::new();
+    fs::write(root.0.join("notes"), "original").unwrap();
+    let mut workspace = grant(&root, WorkspaceAccess::CreateOnly);
+    for (name, args) in [
+        ("read", json!({"path":"notes"})),
+        ("list", json!({"path":"."})),
+        (
+            "edit",
+            json!({"path":"notes","old":"original","new":"changed"}),
+        ),
+        ("write", json!({"path":"notes","content":"changed"})),
+        ("write", json!({"path":"file/.","content":"changed"})),
+        ("write", json!({"path":"file/","content":"changed"})),
+        ("write", json!({"path":"file","content":"\0"})),
+        (
+            "write",
+            json!({"path":"file","content":"é".repeat(crate::configs::files::MAX_WRITE_BYTES)}),
+        ),
+    ] {
+        assert!(
+            matches!(call(&mut workspace, name, args), ToolOutcome::Failed(_)),
+            "{name}"
+        );
+    }
+    assert_eq!(root.0.read_dir().unwrap().count(), 1);
+    assert_eq!(
+        fs::read_to_string(root.0.join("notes")).unwrap(),
+        "original"
+    );
+}
+
+#[test]
 fn write_never_replaces_an_existing_file() {
     let root = TestWorkspace::new();
     let mut workspace = grant(&root, WorkspaceAccess::ReadWrite);

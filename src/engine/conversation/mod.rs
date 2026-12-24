@@ -48,7 +48,7 @@ pub struct TurnInput {
     pub share_history: bool,
     pub context: Vec<ContextField>,
     /// Exists only until this turn finishes. Never restored from history.
-    pub tools: Option<Box<dyn ToolExecutor + Send>>,
+    pub tools: Option<Box<dyn ToolExecutor>>,
     pub(crate) take_amendment: Option<TakeAmendment>,
 }
 

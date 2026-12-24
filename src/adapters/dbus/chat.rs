@@ -48,7 +48,38 @@ pub(super) struct ChatState {
     pub(super) phase: RunPhase,
 }
 
+impl ChatState {
+    fn matches_run(&self, run_id: &str) -> bool {
+        self.run_id
+            .is_some_and(|id| id.as_u128().to_string() == run_id)
+    }
+}
+
 impl Chat {
+    fn ask_in_workspace(
+        &self,
+        prompt: String,
+        share_history: bool,
+        directory: OwnedFd,
+        access: WorkspaceAccess,
+        header: &Header<'_>,
+        emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<String> {
+        drop(self.owner_state(header)?);
+        let workspace =
+            Workspace::new(directory.into(), access).map_err(AgentError::InvalidWorkspace)?;
+        self.submit_run(
+            header,
+            emitter,
+            Operation::Ask {
+                prompt,
+                share_history,
+                fields: Vec::new(),
+                workspace: Some(workspace),
+            },
+        )
+    }
+
     pub(super) fn new(
         agent: &Agent,
         owner: OwnedUniqueName,
@@ -218,19 +249,47 @@ impl Chat {
         #[zbus(header)] header: Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<String> {
-        drop(self.owner_state(&header)?);
-        let workspace = Workspace::new(directory.into(), WorkspaceAccess::ReadOnly)
-            .map_err(AgentError::InvalidWorkspace)?;
-        self.submit_run(
+        self.ask_in_workspace(
+            prompt,
+            share_history,
+            directory,
+            WorkspaceAccess::ReadOnly,
             &header,
             emitter,
-            Operation::Ask {
-                prompt,
-                share_history,
-                fields: Vec::new(),
-                workspace: Some(workspace),
-            },
         )
+    }
+
+    #[zbus(out_args("run_id"))]
+    fn ask_with_write_workspace(
+        &self,
+        prompt: String,
+        share_history: bool,
+        directory: OwnedFd,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<String> {
+        self.ask_in_workspace(
+            prompt,
+            share_history,
+            directory,
+            WorkspaceAccess::CreateOnly,
+            &header,
+            emitter,
+        )
+    }
+
+    #[zbus(out_args("accepted"))]
+    fn respond_to_write(
+        &self,
+        run_id: &str,
+        approve: bool,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<bool> {
+        let mut state = self.owner_state(&header)?;
+        if !state.matches_run(run_id) {
+            return Ok(false);
+        }
+        Ok(state.phase.respond_to_write(approve))
     }
 
     #[zbus(out_args("run_id"))]
@@ -281,10 +340,7 @@ impl Chat {
     #[zbus(out_args("reply"))]
     fn get_result(&self, run_id: &str, #[zbus(header)] header: Header<'_>) -> fdo::Result<String> {
         let state = self.owner_state(&header)?;
-        if state
-            .run_id
-            .is_none_or(|id| id.as_u128().to_string() != run_id)
-        {
+        if !state.matches_run(run_id) {
             return Err(fdo::Error::InvalidArgs("unknown run".into()));
         }
         state.phase.result()

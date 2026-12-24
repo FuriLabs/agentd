@@ -3,14 +3,11 @@
 use super::{
     AgentError,
     chat::{Chat, ChatState},
+    tool::ObservedWorkspace,
 };
 use crate::adapters::{execution::files::Workspace, logging::ErrorReport, storage::Transcript};
 use crate::configs::dbus::EVENT_QUEUE;
-use crate::core::{
-    context::ContextField,
-    conversation::{Message, ToolOutcome, ToolRequest},
-    tools::Tool,
-};
+use crate::core::{context::ContextField, conversation::Message, tools::Tool};
 use crate::engine::{
     conversation::{Conversation, ConversationError, TurnInput},
     ports::{
@@ -21,7 +18,7 @@ use crate::engine::{
 };
 use crate::utils::random_u128;
 use std::{collections::HashMap, sync::Arc};
-use tokio::sync::{OwnedMutexGuard, mpsc};
+use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
 use zbus::{OwnedVariant, Variant, fdo, message::Header, object_server::SignalEmitter};
 
 pub(super) enum Operation {
@@ -49,11 +46,12 @@ pub(super) enum RunPhase {
     Cancelled,
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum Activity {
     Starting,
     Thinking,
     Reading,
+    AwaitingWrite(oneshot::Sender<bool>),
+    Writing,
     Compacting,
 }
 
@@ -89,11 +87,31 @@ impl RunPhase {
             Self::Active { activity, .. } => match activity {
                 Activity::Starting | Activity::Thinking => "thinking",
                 Activity::Reading => "reading",
+                Activity::AwaitingWrite(_) => "awaiting-approval",
+                Activity::Writing => "writing",
                 Activity::Compacting => "compacting",
             },
             Self::Cancelling => "cancelling",
             _ => "idle",
         }
+    }
+
+    pub(super) fn respond_to_write(&mut self, approve: bool) -> bool {
+        let Self::Active { activity, .. } = self else {
+            return false;
+        };
+        let previous = std::mem::replace(activity, Activity::Thinking);
+        let Activity::AwaitingWrite(sender) = previous else {
+            *activity = previous;
+            return false;
+        };
+        if sender.send(approve).is_err() {
+            return false;
+        }
+        if approve {
+            *activity = Activity::Writing;
+        }
+        true
     }
 
     pub(super) fn result(&self) -> fdo::Result<String> {
@@ -137,48 +155,11 @@ impl RunPhase {
     }
 }
 
-enum Event {
+pub(super) enum Event {
     Activity(Activity),
     Delta(String),
-    ToolRequested(String, HashMap<String, OwnedVariant>),
+    ToolRequested(String, HashMap<String, OwnedVariant>, Activity),
     ToolCompleted(String, bool),
-}
-
-struct ObservedWorkspace {
-    workspace: Workspace,
-    events: mpsc::Sender<Event>,
-}
-
-impl ToolExecutor for ObservedWorkspace {
-    fn tools(&self) -> &[Tool] {
-        self.workspace.tools()
-    }
-
-    fn execute(&mut self, request: &ToolRequest) -> ToolOutcome {
-        let name = request.name().to_owned();
-        let args = request
-            .arguments()
-            .iter()
-            .filter_map(|(key, value)| {
-                let arg = if let Some(text) = value.as_str() {
-                    OwnedVariant::from(zbus::Str::from(text.to_owned()))
-                } else {
-                    OwnedVariant::from(value.as_u64()?)
-                };
-                Some((key.clone(), arg))
-            })
-            .collect();
-        // Losing the signal receiver must not interrupt recording a tool outcome.
-        let _ = self
-            .events
-            .blocking_send(Event::ToolRequested(name.clone(), args));
-        let outcome = self.workspace.execute(request);
-        let _ = self.events.blocking_send(Event::ToolCompleted(
-            name,
-            matches!(outcome, ToolOutcome::Succeeded(_)),
-        ));
-        outcome
-    }
 }
 
 struct ObservedProvider {
@@ -292,7 +273,7 @@ impl Chat {
             Box::new(ObservedWorkspace {
                 workspace,
                 events: events.clone(),
-            }) as Box<dyn ToolExecutor + Send>
+            }) as Box<dyn ToolExecutor>
         });
         Some(TurnInput {
             prompt,
@@ -407,8 +388,8 @@ impl Chat {
                     continue;
                 }
                 Event::Delta(text) => Self::message_delta(emitter, &run, &text).await,
-                Event::ToolRequested(name, args) => {
-                    self.report_activity(emitter, id, Activity::Reading).await;
+                Event::ToolRequested(name, args, activity) => {
+                    self.report_activity(emitter, id, activity).await;
                     Self::tool_requested(emitter, &run, &name, args).await
                 }
                 Event::ToolCompleted(name, success) => {
@@ -475,5 +456,25 @@ impl Chat {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_decision_ends_the_approval_prompt_immediately() {
+        let (sender, mut receiver) = oneshot::channel();
+        let mut phase = RunPhase::Active {
+            activity: Activity::AwaitingWrite(sender),
+            amendment_bytes_left: 0,
+            amendment: None,
+        };
+        assert!(phase.respond_to_write(true));
+        assert_eq!(phase.agent_status(), "writing");
+        assert!(!phase.respond_to_write(false));
+        assert_eq!(phase.agent_status(), "writing");
+        assert!(receiver.try_recv().unwrap());
     }
 }

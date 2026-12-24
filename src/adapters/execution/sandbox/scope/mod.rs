@@ -171,7 +171,7 @@ impl TaskScope {
                 "/dev",
                 "--tmpfs",
                 "/tmp",
-                sandbox.workspace.access.mount_flag(),
+                sandbox.workspace.access.mount_flag()?,
                 &workspace.as_raw_fd().to_string(),
                 "/workspace",
                 "--remount-ro",

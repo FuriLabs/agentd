@@ -45,7 +45,8 @@ impl Tool {
             None => Some(default),
             Some(value) => usize::try_from(value.as_u64()?).ok().filter(|n| *n > 0),
         };
-        let path = Path::new(text("path")?);
+        let raw_path = text("path")?;
+        let path = Path::new(raw_path);
         if path.as_os_str().is_empty()
             || path.as_os_str().len() > MAX_PATH_BYTES
             || path.is_absolute()
@@ -68,7 +69,10 @@ impl Tool {
                 })
             }
             Self::List if args.len() == 1 => Some(FileOperation::List { path }),
-            Self::Write if args.len() == 2 => {
+            Self::Write if args.len() == 2 && path.file_name().is_some() => {
+                if raw_path.ends_with('/') || raw_path.ends_with("/.") {
+                    return None;
+                }
                 let content = text("content")?;
                 (content.len() <= MAX_WRITE_BYTES).then_some(FileOperation::Write { path, content })
             }
@@ -90,7 +94,9 @@ impl Tool {
         match self {
             Self::Read => "Read numbered lines, starting at line 1.",
             Self::List => "List one directory. Use . for the workspace root.",
-            Self::Write => "Create a new text file without overwriting.",
+            Self::Write => {
+                "Create a new UTF-8 file at a relative path with owner approval. No overwrites."
+            }
             Self::Edit => "Replace exactly one match in a text file.",
             Self::Which => "Find sandbox executables.",
             Self::Shell => "Run a sandbox command.",

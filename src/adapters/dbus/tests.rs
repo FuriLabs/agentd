@@ -373,6 +373,157 @@ fn invalid_workspace_reports_the_grant_that_failed() {
 }
 
 #[test]
+fn write_creates_only_the_file_approved_by_the_owner() {
+    with_agent(async |client| {
+        let workspace = TestWorkspace::new();
+        let output = complete_write(&client, &workspace, true).await;
+        assert_eq!(output, "Created (6 bytes)");
+        assert_eq!(
+            std::fs::read_to_string(workspace.0.join("note.txt")).unwrap(),
+            "café\n"
+        );
+    });
+}
+
+#[test]
+fn denying_a_write_leaves_the_directory_empty() {
+    with_agent(async |client| {
+        let workspace = TestWorkspace::new();
+        let output = complete_write(&client, &workspace, false).await;
+        assert_eq!(output, "Error: write denied");
+        assert_eq!(workspace.0.read_dir().unwrap().count(), 0);
+    });
+}
+
+fn write_proposal() -> serde_json::Value {
+    let arguments = json!({"path":"note.txt","content":"café\n"});
+    json!({"choices":[{"message":{"role":"assistant","tool_calls":[{
+        "id":"call_write","type":"function",
+        "function":{"name":"write","arguments":arguments.to_string()}
+    }]}}]})
+}
+
+async fn request_write(chat: &Proxy<'_>, workspace: &TestWorkspace) -> String {
+    let dir = File::open(&workspace.0).unwrap();
+    let mut requests = chat.receive_signal("ToolRequested").await.unwrap();
+    let run: String = chat
+        .call(
+            "AskWithWriteWorkspace",
+            &("Create a note", false, Fd::from(&dir)),
+        )
+        .await
+        .unwrap();
+    let event = requests.next().await.unwrap();
+    assert_eq!(
+        event.header().destination().unwrap().as_str(),
+        chat.connection().unique_name().unwrap().as_str()
+    );
+    let (id, name, args) = event
+        .body()
+        .deserialize::<(
+            String,
+            String,
+            std::collections::HashMap<String, zbus::OwnedVariant>,
+        )>()
+        .unwrap();
+    assert_eq!(id, run);
+    assert_eq!(name, "write");
+    assert_eq!(args["path"].downcast_ref::<&str>().unwrap(), "note.txt");
+    assert_eq!(args["content"].downcast_ref::<&str>().unwrap(), "café\n");
+    assert!(!workspace.0.join("note.txt").exists());
+    run
+}
+
+async fn complete_write(client: &Client, workspace: &TestWorkspace, approve: bool) -> String {
+    client.open(None).await;
+    let (port, server) = chat_server::serve_tool_turn(
+        "/chat",
+        [
+            write_proposal(),
+            json!({"choices":[{"message":{"role":"assistant","content":"Done."}}]}),
+        ],
+    );
+    let chat = client.chat_with_provider(port).await;
+    let mut done = chat.receive_signal("RunCompleted").await.unwrap();
+    let run = request_write(&chat, workspace).await;
+    assert!(
+        chat.call::<_, _, bool>("RespondToWrite", &(&run, approve))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !chat
+            .call::<_, _, bool>("RespondToWrite", &(&run, true))
+            .await
+            .unwrap()
+    );
+    assert_eq!(Client::answer(&chat, &run, &mut done).await, "Done.");
+    let requests = server.join().unwrap();
+    assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(requests[0]["tools"][0]["function"]["name"], "write");
+    assert!(requests[1].get("tools").is_none());
+    requests[1]["messages"][2]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn a_write_requires_the_owner_and_current_run_id() {
+    with_agent(async |client| {
+        client.open(None).await;
+        let workspace = TestWorkspace::new();
+        let (port, server) =
+            chat_server::serve_chat("/chat", None, "200 OK", write_proposal().to_string());
+        let chat = client.chat_with_provider(port).await;
+        let run = request_write(&chat, &workspace).await;
+        let other = Client::connect(&client.address).await;
+        let path = client.path.borrow().clone().unwrap();
+        let stranger = other.chat_at(&path).await;
+        let error = stranger
+            .call::<_, _, bool>("RespondToWrite", &(&run, true))
+            .await
+            .unwrap_err();
+        assert!(matches!(dbus_error(error), fdo::Error::AccessDenied(_)));
+        assert!(
+            !chat
+                .call::<_, _, bool>("RespondToWrite", &("wrong", true))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            chat.get_property::<String>("AgentStatus").await.unwrap(),
+            "awaiting-approval"
+        );
+        assert!(chat.call::<_, _, bool>("Cancel", &()).await.unwrap());
+        server.join().unwrap();
+    });
+}
+
+#[test]
+fn cancelling_a_pending_write_revokes_approval() {
+    with_agent(async |client| {
+        client.open(None).await;
+        let workspace = TestWorkspace::new();
+        let (port, server) =
+            chat_server::serve_chat("/chat", None, "200 OK", write_proposal().to_string());
+        let chat = client.chat_with_provider(port).await;
+        let mut cancelled = chat.receive_signal("RunCancelled").await.unwrap();
+        let run = request_write(&chat, &workspace).await;
+        assert!(chat.call::<_, _, bool>("Cancel", &()).await.unwrap());
+        cancelled.next().await.unwrap();
+        assert!(
+            !chat
+                .call::<_, _, bool>("RespondToWrite", &(&run, true))
+                .await
+                .unwrap()
+        );
+        assert_eq!(workspace.0.read_dir().unwrap().count(), 0);
+        server.join().unwrap();
+    });
+}
+
+#[test]
 fn read_only_grant_lasts_one_turn_and_replays_the_answer() {
     use crate::tests::chat_server::serve_tool_turn;
     with_agent(async |client| {
