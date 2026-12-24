@@ -1,6 +1,6 @@
 use super::run::{Activity, Event};
 use crate::adapters::execution::files::Workspace;
-use crate::configs::dbus::WRITE_APPROVAL_TIMEOUT;
+use crate::configs::dbus::APPROVAL_TIMEOUT;
 use crate::core::{
     conversation::{ToolOutcome, ToolRequest},
     tools::Tool,
@@ -16,7 +16,7 @@ pub(super) struct Tools;
 impl Tools {
     #[zbus(out_args("tools"))]
     fn list_tools(&self) -> Vec<(&'static str, &'static str)> {
-        [Tool::Read, Tool::List, Tool::Write]
+        Tool::READ_WRITE
             .iter()
             .map(|tool| (tool.name(), tool.description()))
             .collect()
@@ -53,12 +53,16 @@ impl ObservedWorkspace {
             .map_err(|_| AuthorizationError::Closed)
     }
 
-    async fn request_write(&self, request: &ToolRequest) -> Result<(), AuthorizationError> {
+    async fn request_approval(
+        &self,
+        tool: Tool,
+        request: &ToolRequest,
+    ) -> Result<(), AuthorizationError> {
         // Cancelling or disconnecting drops the sender held by the active phase.
         let (sender, decision) = oneshot::channel();
-        self.notify_request(request, Activity::AwaitingWrite(sender))
+        self.notify_request(request, Activity::AwaitingApproval(sender))
             .await?;
-        let error = match tokio::time::timeout(WRITE_APPROVAL_TIMEOUT, decision).await {
+        let error = match tokio::time::timeout(APPROVAL_TIMEOUT, decision).await {
             Ok(Ok(true)) => {
                 return self
                     .events
@@ -66,9 +70,9 @@ impl ObservedWorkspace {
                     .await
                     .map_err(|_| AuthorizationError::Closed);
             }
-            Ok(Ok(false)) => AuthorizationError::Denied,
-            Ok(Err(_)) => AuthorizationError::Cancelled,
-            Err(_) => AuthorizationError::TimedOut,
+            Ok(Ok(false)) => AuthorizationError::Denied(tool),
+            Ok(Err(_)) => AuthorizationError::Cancelled(tool),
+            Err(_) => AuthorizationError::TimedOut(tool),
         };
         // Preserve the decision in history even if the client has gone away.
         let _ = self
@@ -92,10 +96,8 @@ impl ToolExecutor for ObservedWorkspace {
             .find(|tool| tool.name() == request.name())
         {
             Some(Tool::Read | Tool::List) => self.notify_request(request, Activity::Reading).await,
-            Some(Tool::Write) => self.request_write(request).await,
-            Some(Tool::Edit | Tool::Which | Tool::Shell) | None => {
-                Err(AuthorizationError::Unavailable)
-            }
+            Some(tool @ (Tool::Write | Tool::Edit)) => self.request_approval(*tool, request).await,
+            Some(Tool::Which | Tool::Shell) | None => Err(AuthorizationError::Unavailable),
         }
     }
 

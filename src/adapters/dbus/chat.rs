@@ -272,14 +272,14 @@ impl Chat {
             prompt,
             share_history,
             directory,
-            WorkspaceAccess::CreateOnly,
+            WorkspaceAccess::ReadWrite,
             &header,
             emitter,
         )
     }
 
     #[zbus(out_args("accepted"))]
-    fn respond_to_write(
+    fn respond_to_tool(
         &self,
         run_id: &str,
         approve: bool,
@@ -289,7 +289,7 @@ impl Chat {
         if !state.matches_run(run_id) {
             return Ok(false);
         }
-        Ok(state.phase.respond_to_write(approve))
+        Ok(state.phase.respond_to_tool(approve))
     }
 
     #[zbus(out_args("run_id"))]

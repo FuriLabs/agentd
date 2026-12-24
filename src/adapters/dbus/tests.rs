@@ -373,6 +373,48 @@ fn invalid_workspace_reports_the_grant_that_failed() {
 }
 
 #[test]
+fn an_approved_edit_replaces_only_the_match() {
+    with_agent(async |client| {
+        client.open(None).await;
+        let workspace = TestWorkspace::new();
+        let path = workspace.0.join("note.txt");
+        std::fs::write(&path, "one café\n").unwrap();
+        let args = json!({"path":"note.txt","old":"café","new":"tea"});
+        let (port, server) = chat_server::serve_tool_turn(
+            "/chat",
+            [
+                tool_proposal("edit", args),
+                json!({"choices":[{"message":{"role":"assistant","content":"Done."}}]}),
+            ],
+        );
+        let chat = client.chat_with_provider(port).await;
+        let mut done = chat.receive_signal("RunCompleted").await.unwrap();
+        let run = request_change(
+            &chat,
+            &workspace,
+            "Change café to tea",
+            "edit",
+            &[("old", "café"), ("new", "tea")],
+        )
+        .await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one café\n");
+        assert!(
+            chat.call::<_, _, bool>("RespondToTool", &(&run, true))
+                .await
+                .unwrap()
+        );
+        assert_eq!(Client::answer(&chat, &run, &mut done).await, "Done.");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "one tea\n");
+        let requests = server.join().unwrap();
+        assert!(requests[1].get("tools").is_none());
+        assert_eq!(
+            requests[1]["messages"][2]["content"],
+            "Edited (1 replacement)"
+        );
+    });
+}
+
+#[test]
 fn write_creates_only_the_file_approved_by_the_owner() {
     with_agent(async |client| {
         let workspace = TestWorkspace::new();
@@ -396,21 +438,40 @@ fn denying_a_write_leaves_the_directory_empty() {
 }
 
 fn write_proposal() -> serde_json::Value {
-    let arguments = json!({"path":"note.txt","content":"café\n"});
+    tool_proposal("write", json!({"path":"note.txt","content":"café\n"}))
+}
+
+fn tool_proposal(tool: &str, arguments: serde_json::Value) -> serde_json::Value {
     json!({"choices":[{"message":{"role":"assistant","tool_calls":[{
-        "id":"call_write","type":"function",
-        "function":{"name":"write","arguments":arguments.to_string()}
+        "id":"call_1","type":"function",
+        "function":{"name":tool,"arguments":arguments.to_string()}
     }]}}]})
 }
 
 async fn request_write(chat: &Proxy<'_>, workspace: &TestWorkspace) -> String {
+    let run = request_change(
+        chat,
+        workspace,
+        "Create a note",
+        "write",
+        &[("content", "café\n")],
+    )
+    .await;
+    assert!(!workspace.0.join("note.txt").exists());
+    run
+}
+
+async fn request_change(
+    chat: &Proxy<'_>,
+    workspace: &TestWorkspace,
+    prompt: &str,
+    tool: &str,
+    preview: &[(&str, &str)],
+) -> String {
     let dir = File::open(&workspace.0).unwrap();
     let mut requests = chat.receive_signal("ToolRequested").await.unwrap();
     let run: String = chat
-        .call(
-            "AskWithWriteWorkspace",
-            &("Create a note", false, Fd::from(&dir)),
-        )
+        .call("AskWithWriteWorkspace", &(prompt, false, Fd::from(&dir)))
         .await
         .unwrap();
     let event = requests.next().await.unwrap();
@@ -427,10 +488,11 @@ async fn request_write(chat: &Proxy<'_>, workspace: &TestWorkspace) -> String {
         )>()
         .unwrap();
     assert_eq!(id, run);
-    assert_eq!(name, "write");
+    assert_eq!(name, tool);
     assert_eq!(args["path"].downcast_ref::<&str>().unwrap(), "note.txt");
-    assert_eq!(args["content"].downcast_ref::<&str>().unwrap(), "café\n");
-    assert!(!workspace.0.join("note.txt").exists());
+    for &(key, expected) in preview {
+        assert_eq!(args[key].downcast_ref::<&str>().unwrap(), expected);
+    }
     run
 }
 
@@ -447,20 +509,26 @@ async fn complete_write(client: &Client, workspace: &TestWorkspace, approve: boo
     let mut done = chat.receive_signal("RunCompleted").await.unwrap();
     let run = request_write(&chat, workspace).await;
     assert!(
-        chat.call::<_, _, bool>("RespondToWrite", &(&run, approve))
+        chat.call::<_, _, bool>("RespondToTool", &(&run, approve))
             .await
             .unwrap()
     );
     assert!(
         !chat
-            .call::<_, _, bool>("RespondToWrite", &(&run, true))
+            .call::<_, _, bool>("RespondToTool", &(&run, true))
             .await
             .unwrap()
     );
     assert_eq!(Client::answer(&chat, &run, &mut done).await, "Done.");
     let requests = server.join().unwrap();
-    assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 1);
-    assert_eq!(requests[0]["tools"][0]["function"]["name"], "write");
+    let mut tools: Vec<_> = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    tools.sort_unstable();
+    assert_eq!(tools, ["edit", "list", "read", "write"]);
     assert!(requests[1].get("tools").is_none());
     requests[1]["messages"][2]["content"]
         .as_str()
@@ -481,13 +549,13 @@ fn a_write_requires_the_owner_and_current_run_id() {
         let path = client.path.borrow().clone().unwrap();
         let stranger = other.chat_at(&path).await;
         let error = stranger
-            .call::<_, _, bool>("RespondToWrite", &(&run, true))
+            .call::<_, _, bool>("RespondToTool", &(&run, true))
             .await
             .unwrap_err();
         assert!(matches!(dbus_error(error), fdo::Error::AccessDenied(_)));
         assert!(
             !chat
-                .call::<_, _, bool>("RespondToWrite", &("wrong", true))
+                .call::<_, _, bool>("RespondToTool", &("wrong", true))
                 .await
                 .unwrap()
         );
@@ -514,7 +582,7 @@ fn cancelling_a_pending_write_revokes_approval() {
         cancelled.next().await.unwrap();
         assert!(
             !chat
-                .call::<_, _, bool>("RespondToWrite", &(&run, true))
+                .call::<_, _, bool>("RespondToTool", &(&run, true))
                 .await
                 .unwrap()
         );

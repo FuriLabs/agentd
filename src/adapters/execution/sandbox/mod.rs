@@ -25,11 +25,10 @@ use crate::configs::sandbox::CHECK_INTERVAL;
 pub use super::WorkspaceAccess;
 
 impl WorkspaceAccess {
-    fn mount_flag(self) -> std::io::Result<&'static str> {
+    fn mount_flag(self) -> &'static str {
         match self {
-            Self::ReadOnly => Ok("--ro-bind-fd"),
-            Self::ReadWrite => Ok("--bind-fd"),
-            Self::CreateOnly => Err(std::io::ErrorKind::PermissionDenied.into()),
+            Self::ReadOnly => "--ro-bind-fd",
+            Self::ReadWrite => "--bind-fd",
         }
     }
 }

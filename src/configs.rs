@@ -8,7 +8,7 @@ pub mod dbus {
     pub const TOOL_PATH: &str = "/io/furios/Agentd/Tool";
     pub const CHAT_INTERFACE: &str = "io.furios.Agentd.Chat";
     pub const EVENT_QUEUE: usize = 32;
-    pub const WRITE_APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+    pub const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
     pub const MAX_SESSIONS: usize = 16;
 }
 

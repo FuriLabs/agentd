@@ -38,6 +38,8 @@ pub enum Tool {
 
 impl Tool {
     pub(crate) const READ_ONLY: &'static [Self] = &[Self::Read, Self::List];
+    pub(crate) const READ_WRITE: &'static [Self] =
+        &[Self::Read, Self::List, Self::Write, Self::Edit];
 
     pub(crate) fn parse_arguments(self, args: &Map<String, Value>) -> Option<FileOperation<'_>> {
         let text = |key: &str| args.get(key)?.as_str().filter(|s| !s.contains('\0'));
@@ -51,6 +53,11 @@ impl Tool {
             || path.as_os_str().len() > MAX_PATH_BYTES
             || path.is_absolute()
             || path.components().any(|part| part == Component::ParentDir)
+        {
+            return None;
+        }
+        if matches!(self, Self::Write | Self::Edit)
+            && (path.file_name().is_none() || raw_path.ends_with('/') || raw_path.ends_with("/."))
         {
             return None;
         }
@@ -69,10 +76,7 @@ impl Tool {
                 })
             }
             Self::List if args.len() == 1 => Some(FileOperation::List { path }),
-            Self::Write if args.len() == 2 && path.file_name().is_some() => {
-                if raw_path.ends_with('/') || raw_path.ends_with("/.") {
-                    return None;
-                }
+            Self::Write if args.len() == 2 => {
                 let content = text("content")?;
                 (content.len() <= MAX_WRITE_BYTES).then_some(FileOperation::Write { path, content })
             }
@@ -97,7 +101,9 @@ impl Tool {
             Self::Write => {
                 "Create a new UTF-8 file at a relative path with owner approval. No overwrites."
             }
-            Self::Edit => "Replace exactly one match in a text file.",
+            Self::Edit => {
+                "Replace one unique, exact occurrence of old with new in an existing UTF-8 file at a relative path, with owner approval. Use an empty new string to delete the match."
+            }
             Self::Which => "Find sandbox executables.",
             Self::Shell => "Run a sandbox command.",
         }

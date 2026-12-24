@@ -1,3 +1,5 @@
+use crate::core::tools::Tool;
+
 #[derive(Debug, thiserror::Error)]
 pub enum AuthorizationError {
     #[error("tool unavailable for this workspace")]
@@ -6,10 +8,10 @@ pub enum AuthorizationError {
     InvalidArgument,
     #[error("chat closed")]
     Closed,
-    #[error("write denied")]
-    Denied,
-    #[error("write cancelled")]
-    Cancelled,
-    #[error("write approval timed out")]
-    TimedOut,
+    #[error("{} denied", .0.name())]
+    Denied(Tool),
+    #[error("{} cancelled", .0.name())]
+    Cancelled(Tool),
+    #[error("{} approval timed out", .0.name())]
+    TimedOut(Tool),
 }

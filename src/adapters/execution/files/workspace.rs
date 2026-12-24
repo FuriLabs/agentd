@@ -84,8 +84,7 @@ impl ToolExecutor for Workspace {
     fn tools(&self) -> &[Tool] {
         match self.access {
             WorkspaceAccess::ReadOnly => Tool::READ_ONLY,
-            WorkspaceAccess::CreateOnly => &[Tool::Write],
-            WorkspaceAccess::ReadWrite => &[Tool::Read, Tool::List, Tool::Write, Tool::Edit],
+            WorkspaceAccess::ReadWrite => Tool::READ_WRITE,
         }
     }
 

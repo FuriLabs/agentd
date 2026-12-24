@@ -120,16 +120,14 @@ fn workspace_lists_and_pages_granted_text() {
 }
 
 #[test]
-fn create_only_grant_cannot_read_edit_or_overwrite() {
+fn invalid_writes_leave_the_workspace_unchanged() {
     let root = TestWorkspace::new();
     fs::write(root.0.join("notes"), "original").unwrap();
-    let mut workspace = grant(&root, WorkspaceAccess::CreateOnly);
+    let mut workspace = grant(&root, WorkspaceAccess::ReadWrite);
     for (name, args) in [
-        ("read", json!({"path":"notes"})),
-        ("list", json!({"path":"."})),
         (
             "edit",
-            json!({"path":"notes","old":"original","new":"changed"}),
+            json!({"path":"missing","old":"original","new":"changed"}),
         ),
         ("write", json!({"path":"notes","content":"changed"})),
         ("write", json!({"path":"file/.","content":"changed"})),

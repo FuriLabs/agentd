@@ -50,7 +50,7 @@ pub(super) enum Activity {
     Starting,
     Thinking,
     Reading,
-    AwaitingWrite(oneshot::Sender<bool>),
+    AwaitingApproval(oneshot::Sender<bool>),
     Writing,
     Compacting,
 }
@@ -87,7 +87,7 @@ impl RunPhase {
             Self::Active { activity, .. } => match activity {
                 Activity::Starting | Activity::Thinking => "thinking",
                 Activity::Reading => "reading",
-                Activity::AwaitingWrite(_) => "awaiting-approval",
+                Activity::AwaitingApproval(..) => "awaiting-approval",
                 Activity::Writing => "writing",
                 Activity::Compacting => "compacting",
             },
@@ -96,12 +96,12 @@ impl RunPhase {
         }
     }
 
-    pub(super) fn respond_to_write(&mut self, approve: bool) -> bool {
+    pub(super) fn respond_to_tool(&mut self, approve: bool) -> bool {
         let Self::Active { activity, .. } = self else {
             return false;
         };
         let previous = std::mem::replace(activity, Activity::Thinking);
-        let Activity::AwaitingWrite(sender) = previous else {
+        let Activity::AwaitingApproval(sender) = previous else {
             *activity = previous;
             return false;
         };
@@ -467,13 +467,13 @@ mod tests {
     fn a_decision_ends_the_approval_prompt_immediately() {
         let (sender, mut receiver) = oneshot::channel();
         let mut phase = RunPhase::Active {
-            activity: Activity::AwaitingWrite(sender),
+            activity: Activity::AwaitingApproval(sender),
             amendment_bytes_left: 0,
             amendment: None,
         };
-        assert!(phase.respond_to_write(true));
+        assert!(phase.respond_to_tool(true));
         assert_eq!(phase.agent_status(), "writing");
-        assert!(!phase.respond_to_write(false));
+        assert!(!phase.respond_to_tool(false));
         assert_eq!(phase.agent_status(), "writing");
         assert!(receiver.try_recv().unwrap());
     }
