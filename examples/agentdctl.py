@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Interactive D-Bus client and interface reference for agentd.
 
-Requires python3-dbus and python3-gi. Matches agentd commit d5bc80d.
+Requires python3-dbus and python3-gi.
 """
 
 import argparse
@@ -111,6 +111,13 @@ def split_first_arg(text):
     return first, rest.strip()
 
 
+def parse_single_path(args, usage, required=True):
+    path, extra = split_first_arg(args)
+    if extra or (required and not path):
+        raise ValueError(f"Usage: {usage}")
+    return path or None
+
+
 def require_chat(state):
     chat_id = state["current_chat_id"]
     if not chat_id or chat_id not in state["chats"]:
@@ -131,6 +138,8 @@ def pick_account(state, index_text):
 
 
 def show_prompt(state):
+    if not sys.stdout.isatty():
+        return
     chat_id = state["current_chat_id"]
     label = chat_id[:8] if chat_id else "no-chat"
     chat = state["chats"].get(chat_id) if chat_id else None
@@ -140,7 +149,9 @@ def show_prompt(state):
 
 
 def emit_line(state, text):
-    sys.stdout.write(f"\r\033[K{text}\n")
+    prefix = "\r\033[K" if sys.stdout.isatty() else ""
+    sys.stdout.write(f"{prefix}{text}\n")
+    sys.stdout.flush()
     show_prompt(state)
 
 
@@ -222,7 +233,8 @@ def on_message_delta(state, chat, run_id, text):
     if chat["id"] != state["current_chat_id"]:
         return
     if not chat["streamed"]:
-        sys.stdout.write("\r\033[K")
+        if sys.stdout.isatty():
+            sys.stdout.write("\r\033[K")
         chat["streamed"] = True
     sys.stdout.write(text)
     sys.stdout.flush()
@@ -442,7 +454,7 @@ def create_or_open_chat(state, chat_id=None, directory=None):
 
 
 def cmd_new(state, args):
-    directory = args.strip() or None
+    directory = parse_single_path(args, "/new [DIR]", required=False)
     chat = create_or_open_chat(state, chat_id=None, directory=directory)
     mode = f"persistent ({directory})" if directory else "ephemeral"
     emit_line(state, f"Created chat {chat['id']} at {chat['path']} [{mode}].")
@@ -540,9 +552,7 @@ def cmd_compact(state, args):
 
 def cmd_export(state, args):
     chat = require_chat(state)
-    path = args.strip()
-    if not path:
-        raise ValueError("Usage: /export FILE")
+    path = parse_single_path(args, "/export FILE")
     unix_fd = chat["api"].Export()
     write_unix_fd_to_new_file(unix_fd, path)
     emit_line(state, f"Exported history to {path}.")
@@ -550,9 +560,7 @@ def cmd_export(state, args):
 
 def cmd_import(state, args):
     chat = require_chat(state)
-    path = args.strip()
-    if not path:
-        raise ValueError("Usage: /import FILE")
+    path = parse_single_path(args, "/import FILE")
     fd = read_file_to_sealed_memfd(path)
     try:
         ok = bool(chat["api"].Import(dbus.types.UnixFd(fd)))
