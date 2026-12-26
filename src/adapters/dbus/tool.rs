@@ -1,13 +1,18 @@
-use super::run::{Activity, Event};
+use super::{
+    chat::Chat,
+    run::{Activity, Event},
+};
 use crate::adapters::execution::files::Workspace;
 use crate::configs::dbus::APPROVAL_TIMEOUT;
 use crate::core::{
-    conversation::{ToolOutcome, ToolRequest},
+    conversation::{ToolCallId, ToolOutcome, ToolRequest},
     tools::Tool,
 };
 use crate::engine::ports::tools::{AuthorizationError, ToolExecutor};
+use crate::engine::runs::RunId;
 use std::collections::HashMap;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 use zbus::OwnedVariant;
 
 pub(super) struct Tools;
@@ -28,12 +33,80 @@ pub(super) struct ObservedWorkspace {
     pub(super) events: mpsc::Sender<Event>,
 }
 
+pub(super) enum Decision {
+    Approved,
+    Denied,
+    Expired,
+}
+
+pub(super) struct PendingApproval {
+    pub call_id: ToolCallId,
+    pub sender: oneshot::Sender<Decision>,
+    pub deadline: Instant,
+}
+
+impl PendingApproval {
+    pub fn new(call_id: ToolCallId, sender: oneshot::Sender<Decision>) -> Self {
+        Self {
+            call_id,
+            sender,
+            deadline: Instant::now() + APPROVAL_TIMEOUT,
+        }
+    }
+}
+
+pub(super) struct Announcement {
+    pub id: ToolCallId,
+    pub name: String,
+    pub arguments: HashMap<String, OwnedVariant>,
+    pub approval: Option<oneshot::Sender<Decision>>,
+    pub ack: oneshot::Sender<Instant>,
+}
+
+impl Chat {
+    pub(super) async fn announce_tool(
+        &self,
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        run: RunId,
+        request: Announcement,
+    ) -> zbus::Result<Option<(ToolCallId, String)>> {
+        let (activity, deadline) = match request.approval {
+            Some(sender) => {
+                let pending = PendingApproval::new(request.id, sender);
+                let deadline = pending.deadline;
+                (Activity::AwaitingApproval(pending), deadline)
+            }
+            None => (Activity::Reading, Instant::now()),
+        };
+        if !self.report_activity(emitter, run, activity).await {
+            drop(request.ack);
+            return Ok(None);
+        }
+        let sent = Self::tool_requested(
+            emitter,
+            &run.as_u128().to_string(),
+            request.id.as_u64(),
+            &request.name,
+            request.arguments,
+        )
+        .await;
+        if let Err(error) = sent {
+            drop(request.ack);
+            self.report_activity(emitter, run, Activity::Thinking).await;
+            return Err(error);
+        }
+        // Even if the waiter disappeared, the owner is owed a completion.
+        let _ = request.ack.send(deadline);
+        Ok(Some((request.id, request.name)))
+    }
+}
+
 impl ObservedWorkspace {
     async fn notify_request(
         &self,
         request: &ToolRequest,
-        activity: Activity,
-    ) -> Result<(), AuthorizationError> {
+        approval: Option<oneshot::Sender<Decision>>,
+    ) -> Result<Instant, AuthorizationError> {
         let mut arguments = HashMap::with_capacity(request.arguments().len());
         for (key, value) in request.arguments() {
             let argument = if let Some(text) = value.as_str() {
@@ -43,14 +116,18 @@ impl ObservedWorkspace {
             };
             arguments.insert(key.clone(), argument);
         }
+        let (ack, announced) = oneshot::channel();
         self.events
-            .send(Event::ToolRequested(
-                request.name().to_owned(),
+            .send(Event::ToolRequested(Announcement {
+                id: request.id(),
+                name: request.name().to_owned(),
                 arguments,
-                activity,
-            ))
+                approval,
+                ack,
+            }))
             .await
-            .map_err(|_| AuthorizationError::Closed)
+            .map_err(|_| AuthorizationError::Closed)?;
+        announced.await.map_err(|_| AuthorizationError::Closed)
     }
 
     async fn request_approval(
@@ -58,28 +135,40 @@ impl ObservedWorkspace {
         tool: Tool,
         request: &ToolRequest,
     ) -> Result<(), AuthorizationError> {
-        // Cancelling or disconnecting drops the sender held by the active phase.
-        let (sender, decision) = oneshot::channel();
-        self.notify_request(request, Activity::AwaitingApproval(sender))
-            .await?;
-        let error = match tokio::time::timeout(APPROVAL_TIMEOUT, decision).await {
-            Ok(Ok(true)) => {
-                return self
-                    .events
-                    .send(Event::Activity(Activity::Writing))
-                    .await
-                    .map_err(|_| AuthorizationError::Closed);
+        let (sender, mut decision) = oneshot::channel();
+        let deadline = self.notify_request(request, Some(sender)).await?;
+        // Resolve the deadline under the same state lock as RespondToTool.
+        tokio::select! {
+            result = &mut decision => {
+                self.publish_decision(request.id()).await?;
+                Self::approval_result(tool, result)
             }
-            Ok(Ok(false)) => AuthorizationError::Denied(tool),
-            Ok(Err(_)) => AuthorizationError::Cancelled(tool),
-            Err(_) => AuthorizationError::TimedOut(tool),
-        };
-        // Preserve the decision in history even if the client has gone away.
-        let _ = self
-            .events
-            .send(Event::ToolCompleted(request.name().to_owned(), false))
-            .await;
-        Err(error)
+            _ = tokio::time::sleep_until(deadline) => {
+                self.publish_decision(request.id()).await?;
+                Self::approval_result(tool, decision.await)
+            }
+        }
+    }
+
+    async fn publish_decision(&self, id: ToolCallId) -> Result<(), AuthorizationError> {
+        let (ack, published) = oneshot::channel();
+        self.events
+            .send(Event::ApprovalResolved(id, ack))
+            .await
+            .map_err(|_| AuthorizationError::Closed)?;
+        published.await.map_err(|_| AuthorizationError::Closed)
+    }
+
+    fn approval_result(
+        tool: Tool,
+        result: Result<Decision, oneshot::error::RecvError>,
+    ) -> Result<(), AuthorizationError> {
+        match result {
+            Ok(Decision::Approved) => Ok(()),
+            Ok(Decision::Denied) => Err(AuthorizationError::Denied(tool)),
+            Ok(Decision::Expired) => Err(AuthorizationError::TimedOut(tool)),
+            Err(_) => Err(AuthorizationError::Cancelled(tool)),
+        }
     }
 }
 
@@ -95,19 +184,18 @@ impl ToolExecutor for ObservedWorkspace {
             .iter()
             .find(|tool| tool.name() == request.name())
         {
-            Some(Tool::Read | Tool::List) => self.notify_request(request, Activity::Reading).await,
+            Some(Tool::Read | Tool::List) => self.notify_request(request, None).await.map(|_| ()),
             Some(tool @ (Tool::Write | Tool::Edit)) => self.request_approval(*tool, request).await,
             Some(Tool::Which | Tool::Shell) | None => Err(AuthorizationError::Unavailable),
         }
     }
 
+    async fn completed(&mut self, id: ToolCallId, success: bool) {
+        // Preserve the journal outcome even if the owner disconnected.
+        let _ = self.events.send(Event::ToolCompleted(id, success)).await;
+    }
+
     fn execute(&mut self, request: &ToolRequest) -> ToolOutcome {
-        let outcome = self.workspace.execute(request);
-        // Signal delivery must not interrupt recording a completed action.
-        let _ = self.events.blocking_send(Event::ToolCompleted(
-            request.name().to_owned(),
-            matches!(outcome, ToolOutcome::Succeeded(_)),
-        ));
-        outcome
+        self.workspace.execute(request)
     }
 }

@@ -389,7 +389,7 @@ fn an_approved_edit_replaces_only_the_match() {
         );
         let chat = client.chat_with_provider(port).await;
         let mut done = chat.receive_signal("RunCompleted").await.unwrap();
-        let run = request_change(
+        let (run, call) = request_change(
             &chat,
             &workspace,
             "Change café to tea",
@@ -399,7 +399,7 @@ fn an_approved_edit_replaces_only_the_match() {
         .await;
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one café\n");
         assert!(
-            chat.call::<_, _, bool>("RespondToTool", &(&run, true))
+            chat.call::<_, _, bool>("RespondToTool", &(&run, call, true))
                 .await
                 .unwrap()
         );
@@ -448,7 +448,7 @@ fn tool_proposal(tool: &str, arguments: serde_json::Value) -> serde_json::Value 
     }]}}]})
 }
 
-async fn request_write(chat: &Proxy<'_>, workspace: &TestWorkspace) -> String {
+async fn request_write(chat: &Proxy<'_>, workspace: &TestWorkspace) -> (String, u64) {
     let run = request_change(
         chat,
         workspace,
@@ -467,7 +467,7 @@ async fn request_change(
     prompt: &str,
     tool: &str,
     preview: &[(&str, &str)],
-) -> String {
+) -> (String, u64) {
     let dir = File::open(&workspace.0).unwrap();
     let mut requests = chat.receive_signal("ToolRequested").await.unwrap();
     let run: String = chat
@@ -479,10 +479,11 @@ async fn request_change(
         event.header().destination().unwrap().as_str(),
         chat.connection().unique_name().unwrap().as_str()
     );
-    let (id, name, args) = event
+    let (id, call, name, args) = event
         .body()
         .deserialize::<(
             String,
+            u64,
             String,
             std::collections::HashMap<String, zbus::OwnedVariant>,
         )>()
@@ -493,7 +494,7 @@ async fn request_change(
     for &(key, expected) in preview {
         assert_eq!(args[key].downcast_ref::<&str>().unwrap(), expected);
     }
-    run
+    (run, call)
 }
 
 async fn complete_write(client: &Client, workspace: &TestWorkspace, approve: bool) -> String {
@@ -507,17 +508,32 @@ async fn complete_write(client: &Client, workspace: &TestWorkspace, approve: boo
     );
     let chat = client.chat_with_provider(port).await;
     let mut done = chat.receive_signal("RunCompleted").await.unwrap();
-    let run = request_write(&chat, workspace).await;
+    let mut completed = chat.receive_signal("ToolCompleted").await.unwrap();
+    let (run, call) = request_write(&chat, workspace).await;
     assert!(
-        chat.call::<_, _, bool>("RespondToTool", &(&run, approve))
+        !chat
+            .call::<_, _, bool>("RespondToTool", &(&run, call + 1, true))
+            .await
+            .unwrap()
+    );
+    assert!(
+        chat.call::<_, _, bool>("RespondToTool", &(&run, call, approve))
             .await
             .unwrap()
     );
     assert!(
         !chat
-            .call::<_, _, bool>("RespondToTool", &(&run, true))
+            .call::<_, _, bool>("RespondToTool", &(&run, call, true))
             .await
             .unwrap()
+    );
+    let event = completed.next().await.unwrap();
+    assert_eq!(
+        event
+            .body()
+            .deserialize::<(String, u64, String, bool)>()
+            .unwrap(),
+        (run.clone(), call, "write".into(), approve)
     );
     assert_eq!(Client::answer(&chat, &run, &mut done).await, "Done.");
     let requests = server.join().unwrap();
@@ -544,18 +560,18 @@ fn a_write_requires_the_owner_and_current_run_id() {
         let (port, server) =
             chat_server::serve_chat("/chat", None, "200 OK", write_proposal().to_string());
         let chat = client.chat_with_provider(port).await;
-        let run = request_write(&chat, &workspace).await;
+        let (run, call) = request_write(&chat, &workspace).await;
         let other = Client::connect(&client.address).await;
         let path = client.path.borrow().clone().unwrap();
         let stranger = other.chat_at(&path).await;
         let error = stranger
-            .call::<_, _, bool>("RespondToTool", &(&run, true))
+            .call::<_, _, bool>("RespondToTool", &(&run, call, true))
             .await
             .unwrap_err();
         assert!(matches!(dbus_error(error), fdo::Error::AccessDenied(_)));
         assert!(
             !chat
-                .call::<_, _, bool>("RespondToTool", &("wrong", true))
+                .call::<_, _, bool>("RespondToTool", &("wrong", call, true))
                 .await
                 .unwrap()
         );
@@ -577,12 +593,21 @@ fn cancelling_a_pending_write_revokes_approval() {
             chat_server::serve_chat("/chat", None, "200 OK", write_proposal().to_string());
         let chat = client.chat_with_provider(port).await;
         let mut cancelled = chat.receive_signal("RunCancelled").await.unwrap();
-        let run = request_write(&chat, &workspace).await;
+        let mut completed = chat.receive_signal("ToolCompleted").await.unwrap();
+        let (run, call) = request_write(&chat, &workspace).await;
         assert!(chat.call::<_, _, bool>("Cancel", &()).await.unwrap());
         cancelled.next().await.unwrap();
+        let event = completed.next().await.unwrap();
+        assert_eq!(
+            event
+                .body()
+                .deserialize::<(String, u64, String, bool)>()
+                .unwrap(),
+            (run.clone(), call, "write".into(), false)
+        );
         assert!(
             !chat
-                .call::<_, _, bool>("RespondToTool", &(&run, true))
+                .call::<_, _, bool>("RespondToTool", &(&run, call, true))
                 .await
                 .unwrap()
         );

@@ -14,6 +14,27 @@ struct Reply {
     external_id: Option<String>,
 }
 
+struct StepFinalizer {
+    id: ToolCallId,
+    outcome: ToolOutcome,
+}
+
+impl StepFinalizer {
+    async fn finish<S: Journal>(
+        self,
+        turn: &mut Turn<'_, S>,
+        executor: &mut dyn ToolExecutor,
+    ) -> Result<Message, ConversationError> {
+        executor
+            .completed(self.id, matches!(self.outcome, ToolOutcome::Succeeded(_)))
+            .await;
+        let result = Message::ToolResult(ToolResult::new(self.id, self.outcome));
+        turn.record_message(HistoryStage::ToolResult, result.clone(), None)
+            .await?;
+        Ok(result)
+    }
+}
+
 pub(super) struct Turn<'a, S> {
     ids: CallIds,
     conversation: &'a mut Conversation<S>,
@@ -155,21 +176,56 @@ impl<'a, S: Journal> Turn<'a, S> {
         if let Some(id) = external_id {
             self.ids.insert(request.id(), id);
         }
-        if cancel.is_requested() {
-            return Ok(None);
-        }
-        let outcome = match executor.authorize(request).await {
+        let authorization = if cancel.is_requested() {
+            Ok(())
+        } else {
+            executor.authorize(request).await
+        };
+        let outcome = match authorization {
             Err(error) => ToolOutcome::Failed(error.to_string()),
             Ok(()) if cancel.is_requested() => ToolOutcome::Failed("cancelled".into()),
             Ok(()) => {
-                let request = request.clone();
-                tokio::task::spawn_blocking(move || executor.execute(&request)).await?
+                let work_request = request.clone();
+                let token = cancel.worker_token();
+                let work = tokio::task::spawn_blocking(move || {
+                    let outcome = if token.is_cancelled() {
+                        ToolOutcome::Failed("cancelled".into())
+                    } else {
+                        executor.execute(&work_request)
+                    };
+                    (executor, outcome)
+                })
+                .await;
+                match work {
+                    Ok((returned, outcome)) => {
+                        executor = returned;
+                        outcome
+                    }
+                    Err(error) => {
+                        let result = ToolResult::new(
+                            request.id(),
+                            ToolOutcome::Failed("tool outcome unknown".into()),
+                        );
+                        self.record_message(
+                            HistoryStage::ToolResult,
+                            Message::ToolResult(result),
+                            None,
+                        )
+                        .await?;
+                        self.record_event(HistoryStage::FinalOutcome, RunEventKind::Failed)
+                            .await?;
+                        return Err(error.into());
+                    }
+                }
             }
         };
-        let result = Message::ToolResult(ToolResult::new(request.id(), outcome));
-        self.record_message(HistoryStage::ToolResult, result.clone(), None)
-            .await?;
-        Ok(Some(result))
+        let result = StepFinalizer {
+            id: request.id(),
+            outcome,
+        }
+        .finish(self, executor.as_mut())
+        .await?;
+        Ok((!cancel.is_requested()).then_some(result))
     }
 
     async fn exchange(

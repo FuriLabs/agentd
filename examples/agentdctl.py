@@ -201,15 +201,15 @@ def attach_chat(bus, path, state):
         "next_context": [],
         "run_id": None,
         "last_run_id": None,
-        "pending_approval_run": None,
+        "pending_approval": None,
         "streamed": False,
     }
 
     chat["signals"] = [
         api.connect_to_signal("MessageDelta", lambda rid, txt: on_message_delta(state, chat, str(rid), str(txt))),
         api.connect_to_signal("MessageReceived", lambda rid, msg: on_message_received(state, chat, str(rid), str(msg))),
-        api.connect_to_signal("ToolRequested", lambda rid, tool, args: on_tool_requested(state, chat, str(rid), str(tool), args)),
-        api.connect_to_signal("ToolCompleted", lambda rid, tool, ok: on_tool_completed(state, chat, str(rid), str(tool), bool(ok))),
+        api.connect_to_signal("ToolRequested", lambda rid, cid, tool, args: on_tool_requested(state, chat, str(rid), int(cid), str(tool), args)),
+        api.connect_to_signal("ToolCompleted", lambda rid, cid, tool, ok: on_tool_completed(state, chat, str(rid), int(cid), str(tool), bool(ok))),
         api.connect_to_signal("RunCompleted", lambda rid: on_run_completed(state, chat, str(rid))),
         api.connect_to_signal("RunFailed", lambda rid, err: on_run_failed(state, chat, str(rid), str(err))),
         api.connect_to_signal("RunCancelled", lambda rid: on_run_cancelled(state, chat, str(rid))),
@@ -246,31 +246,31 @@ def on_message_received(state, chat, run_id, message):
         emit_line(state, message)
 
 
-def on_tool_requested(state, chat, run_id, tool, arguments):
+def on_tool_requested(state, chat, run_id, call_id, tool, arguments):
+    if chat["run_id"] != run_id:
+        return
     if chat["streamed"]:
         sys.stdout.write("\n")
         chat["streamed"] = False
 
-    lines = [f"[tool:{tool}] run={run_id}"]
+    lines = [f"[tool:{tool} #{call_id}] run={run_id}"]
     for key, value in arguments.items():
-        val_str = str(value)
-        if "\n" in val_str:
-            lines.append(f"  {key}:\n    " + val_str.replace("\n", "\n    "))
-        else:
-            lines.append(f"  {key}: {val_str}")
+        lines.append(f"  {key}: {str(value)!r}")
 
     if tool in APPROVAL_TOOLS:
-        chat["pending_approval_run"] = run_id
-        lines.append("  -> Reply /approve or /deny within 120 seconds.")
+        chat["pending_approval"] = (run_id, call_id)
+        lines.append(f"  -> Reply /approve {call_id} or /deny {call_id} within 120 seconds.")
 
     emit_line(state, "\n".join(lines))
 
 
-def on_tool_completed(state, chat, run_id, tool, success):
-    if chat["pending_approval_run"] == run_id:
-        chat["pending_approval_run"] = None
+def on_tool_completed(state, chat, run_id, call_id, tool, success):
+    if chat["run_id"] != run_id:
+        return
+    if chat["pending_approval"] == (run_id, call_id):
+        chat["pending_approval"] = None
     outcome = "ok" if success else "failed"
-    emit_line(state, f"[tool:{tool}] {outcome}")
+    emit_line(state, f"[tool:{tool} #{call_id}] {outcome}")
 
 
 def finish_run(state, chat, run_id, footer=None):
@@ -280,8 +280,7 @@ def finish_run(state, chat, run_id, footer=None):
     chat["last_run_id"] = run_id
     if chat["run_id"] == run_id:
         chat["run_id"] = None
-    if chat["pending_approval_run"] == run_id:
-        chat["pending_approval_run"] = None
+        chat["pending_approval"] = None
     if footer:
         emit_line(state, footer)
     else:
@@ -597,24 +596,27 @@ def cmd_write(state, args):
     start_workspace_ask(state, args, writable=True)
 
 
-def decide_tool(state, approve):
+def decide_tool(state, args, approve):
     chat = require_chat(state)
-    run_id = chat["pending_approval_run"] or chat["run_id"]
-    if not run_id:
-        raise ValueError("No active run awaiting tool approval.")
-    accepted = bool(chat["api"].RespondToTool(run_id, dbus.Boolean(approve)))
-    if accepted:
-        chat["pending_approval_run"] = None
+    run_id = chat["run_id"]
+    if not args.isascii() or not args.isdecimal() or not 0 < int(args) < 2**64:
+        raise ValueError("Enter the displayed tool call ID.")
+    call_id = int(args)
+    if chat["pending_approval"] != (run_id, call_id):
+        raise ValueError("No matching tool request awaiting approval.")
+    accepted = bool(chat["api"].RespondToTool(run_id, dbus.UInt64(call_id), dbus.Boolean(approve)))
+    if chat["pending_approval"] == (run_id, call_id):
+        chat["pending_approval"] = None
     verb = "Approved" if approve else "Denied"
     emit_line(state, f"{verb} tool request." if accepted else "RespondToTool returned false (no pending request).")
 
 
 def cmd_approve(state, args):
-    decide_tool(state, approve=True)
+    decide_tool(state, args, approve=True)
 
 
 def cmd_deny(state, args):
-    decide_tool(state, approve=False)
+    decide_tool(state, args, approve=False)
 
 
 def cmd_amend(state, args):
@@ -685,8 +687,8 @@ COMMAND_TABLE = [
 
     ("Workspace & Runs", "/read", "/read DIR PROMPT", "Grant read-only workspace FD for one turn", False, cmd_read),
     ("Workspace & Runs", "/write", "/write DIR PROMPT", "Grant read-write workspace FD (approves writes)", False, cmd_write),
-    ("Workspace & Runs", "/approve", "/approve", "Approve pending write/edit within 120s", True, cmd_approve),
-    ("Workspace & Runs", "/deny", "/deny", "Deny pending write/edit", True, cmd_deny),
+    ("Workspace & Runs", "/approve", "/approve ID", "Approve pending write/edit within 120s", True, cmd_approve),
+    ("Workspace & Runs", "/deny", "/deny ID", "Deny pending write/edit", True, cmd_deny),
     ("Workspace & Runs", "/amend", "/amend TEXT", "Queue a prompt amendment for active run", True, cmd_amend),
     ("Workspace & Runs", "/cancel", "/cancel", "Cancel the current run", True, cmd_cancel),
     ("Workspace & Runs", "/result", "/result [RUN_ID]", "Fetch stored final reply for a run", True, cmd_result),

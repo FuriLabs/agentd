@@ -21,6 +21,10 @@ pub type RunResult<'a, W> =
 pub struct RunCancellation<'a>(&'a RunProgress);
 
 impl RunCancellation<'_> {
+    pub(crate) fn worker_token(&self) -> CancellationToken {
+        self.0.cancel.child_token()
+    }
+
     /// Returns whether the coordinator has requested cancellation.
     pub fn is_requested(&self) -> bool {
         self.0.cancel.is_cancelled()

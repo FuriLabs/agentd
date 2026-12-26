@@ -3,11 +3,15 @@
 use super::{
     AgentError,
     chat::{Chat, ChatState},
-    tool::ObservedWorkspace,
+    tool::{Announcement, Decision, ObservedWorkspace, PendingApproval},
 };
 use crate::adapters::{execution::files::Workspace, logging::ErrorReport, storage::Transcript};
 use crate::configs::dbus::EVENT_QUEUE;
-use crate::core::{context::ContextField, conversation::Message, tools::Tool};
+use crate::core::{
+    context::ContextField,
+    conversation::{Message, ToolCallId},
+    tools::Tool,
+};
 use crate::engine::{
     conversation::{Conversation, ConversationError, TurnInput},
     ports::{
@@ -19,7 +23,8 @@ use crate::engine::{
 use crate::utils::random_u128;
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
-use zbus::{OwnedVariant, Variant, fdo, message::Header, object_server::SignalEmitter};
+use tokio::time::Instant;
+use zbus::{Variant, fdo, message::Header, object_server::SignalEmitter};
 
 pub(super) enum Operation {
     Ask {
@@ -50,7 +55,7 @@ pub(super) enum Activity {
     Starting,
     Thinking,
     Reading,
-    AwaitingApproval(oneshot::Sender<bool>),
+    AwaitingApproval(PendingApproval),
     Writing,
     Compacting,
 }
@@ -96,19 +101,35 @@ impl RunPhase {
         }
     }
 
-    pub(super) fn respond_to_tool(&mut self, approve: bool) -> bool {
+    pub(super) fn respond_to_tool(&mut self, id: ToolCallId, approve: bool) -> bool {
+        self.resolve(id, Some(approve))
+    }
+
+    fn resolve(&mut self, id: ToolCallId, response: Option<bool>) -> bool {
         let Self::Active { activity, .. } = self else {
             return false;
         };
-        let previous = std::mem::replace(activity, Activity::Thinking);
-        let Activity::AwaitingApproval(sender) = previous else {
-            *activity = previous;
+        let Activity::AwaitingApproval(pending) = activity else {
             return false;
         };
-        if sender.send(approve).is_err() {
+        if pending.call_id != id {
             return false;
         }
-        if approve {
+        let expired = Instant::now() >= pending.deadline;
+        let decision = match response {
+            _ if expired => Decision::Expired,
+            Some(true) => Decision::Approved,
+            Some(false) => Decision::Denied,
+            None => return false,
+        };
+        let Activity::AwaitingApproval(pending) = std::mem::replace(activity, Activity::Thinking)
+        else {
+            unreachable!()
+        };
+        if pending.sender.send(decision).is_err() || expired {
+            return false;
+        }
+        if response == Some(true) {
             *activity = Activity::Writing;
         }
         true
@@ -158,8 +179,9 @@ impl RunPhase {
 pub(super) enum Event {
     Activity(Activity),
     Delta(String),
-    ToolRequested(String, HashMap<String, OwnedVariant>, Activity),
-    ToolCompleted(String, bool),
+    ToolRequested(Announcement),
+    ApprovalResolved(ToolCallId, oneshot::Sender<()>),
+    ToolCompleted(ToolCallId, bool),
 }
 
 struct ObservedProvider {
@@ -358,6 +380,8 @@ impl Chat {
     }
 
     pub(super) async fn publish_run_status(&self, emitter: &SignalEmitter<'_>, id: RunId) {
+        // Serialize publication, then snapshot current state, never a queued value.
+        let _publisher = self.status_publisher.lock().await;
         let run = id.as_u128().to_string();
         let values = {
             let Ok(state) = self.lock_state() else { return };
@@ -384,6 +408,7 @@ impl Chat {
         mut receiver: mpsc::Receiver<Event>,
     ) {
         let run = id.as_u128().to_string();
+        let mut announced = None;
         while let Some(event) = receiver.recv().await {
             let sent = match event {
                 Event::Activity(activity) => {
@@ -391,29 +416,74 @@ impl Chat {
                     continue;
                 }
                 Event::Delta(text) => Self::message_delta(emitter, &run, &text).await,
-                Event::ToolRequested(name, args, activity) => {
-                    self.report_activity(emitter, id, activity).await;
-                    Self::tool_requested(emitter, &run, &name, args).await
+                Event::ToolRequested(request) => self
+                    .announce_tool(emitter, id, request)
+                    .await
+                    .map(|call| announced = call),
+                Event::ApprovalResolved(call, ack) => {
+                    if let Ok(mut state) = self.lock_state()
+                        && state.run_id == Some(id)
+                    {
+                        state.phase.resolve(call, None);
+                    }
+                    self.publish_run_status(emitter, id).await;
+                    let _ = ack.send(());
+                    continue;
                 }
-                Event::ToolCompleted(name, success) => {
-                    Self::tool_completed(emitter, &run, &name, success).await
+                Event::ToolCompleted(call, success) => {
+                    if announced
+                        .as_ref()
+                        .is_some_and(|(current, _)| *current == call)
+                    {
+                        Self::complete_announced(emitter, &run, announced.take(), success).await
+                    } else {
+                        continue;
+                    }
                 }
             };
             if let Err(error) = sent {
                 ErrorReport::log("run", "could not send progress", &error);
             }
         }
+        // A panicking worker can close the queue with an announcement outstanding.
+        if let Err(error) = Self::complete_announced(emitter, &run, announced, false).await {
+            ErrorReport::log("run", "could not report interrupted tool", &error);
+        }
     }
 
-    async fn report_activity(&self, emitter: &SignalEmitter<'_>, id: RunId, activity: Activity) {
+    async fn complete_announced(
+        emitter: &SignalEmitter<'_>,
+        run: &str,
+        announced: Option<(ToolCallId, String)>,
+        success: bool,
+    ) -> zbus::Result<()> {
+        if let Some((id, name)) = announced {
+            Self::tool_completed(emitter, run, id.as_u64(), &name, success).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn report_activity(
+        &self,
+        emitter: &SignalEmitter<'_>,
+        id: RunId,
+        activity: Activity,
+    ) -> bool {
         if let Ok(mut state) = self.lock_state()
+            && state.open
+            && state.run_id == Some(id)
             && let RunPhase::Active {
                 activity: current, ..
             } = &mut state.phase
         {
             *current = activity;
+        } else {
+            return false;
         }
         self.publish_run_status(emitter, id).await;
+        self.lock_state().is_ok_and(|state| {
+            state.open && state.run_id == Some(id) && matches!(state.phase, RunPhase::Active { .. })
+        })
     }
 
     // Make GetResult available before notifying the client.
@@ -467,17 +537,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_decision_ends_the_approval_prompt_immediately() {
+    fn a_late_decision_expires_only_its_own_approval() {
         let (sender, mut receiver) = oneshot::channel();
+        let id = ToolCallId::new(42);
         let mut phase = RunPhase::Active {
-            activity: Activity::AwaitingApproval(sender),
+            activity: Activity::AwaitingApproval(PendingApproval {
+                call_id: id,
+                sender,
+                deadline: Instant::now(),
+            }),
             amendment_bytes_left: 0,
             amendment: None,
         };
-        assert!(phase.respond_to_tool(true));
+        assert!(!phase.respond_to_tool(id, true));
+        assert_eq!(phase.agent_status(), "thinking");
+        assert!(matches!(receiver.try_recv(), Ok(Decision::Expired)));
+    }
+
+    #[test]
+    fn a_decision_ends_the_approval_prompt_immediately() {
+        let (sender, mut receiver) = oneshot::channel();
+        let mut phase = RunPhase::Active {
+            activity: Activity::AwaitingApproval(PendingApproval::new(ToolCallId::new(42), sender)),
+            amendment_bytes_left: 0,
+            amendment: None,
+        };
+        assert!(!phase.respond_to_tool(ToolCallId::new(41), true));
+        assert!(phase.respond_to_tool(ToolCallId::new(42), true));
         assert_eq!(phase.agent_status(), "writing");
-        assert!(!phase.respond_to_tool(false));
+        assert!(!phase.respond_to_tool(ToolCallId::new(42), false));
         assert_eq!(phase.agent_status(), "writing");
-        assert!(receiver.try_recv().unwrap());
+        assert!(matches!(receiver.try_recv(), Ok(Decision::Approved)));
     }
 }

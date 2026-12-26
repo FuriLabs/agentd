@@ -1,6 +1,6 @@
 //! The application boundary for a scoped tool implementation.
 
-use crate::core::conversation::{ToolOutcome, ToolRequest};
+use crate::core::conversation::{ToolCallId, ToolOutcome, ToolRequest};
 use crate::core::tools::Tool;
 
 mod errors;
@@ -18,6 +18,8 @@ pub trait ToolExecutor: Send {
     async fn authorize(&mut self, _request: &ToolRequest) -> Result<(), AuthorizationError> {
         Ok(())
     }
+
+    async fn completed(&mut self, _id: ToolCallId, _success: bool) {}
 
     /// Returns the outcome of a single tool request.
     fn execute(&mut self, request: &ToolRequest) -> ToolOutcome;

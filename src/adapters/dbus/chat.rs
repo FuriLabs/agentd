@@ -32,6 +32,7 @@ pub(super) struct Chat {
     persistent: bool,
     conversation: Arc<tokio::sync::Mutex<Conversation<Transcript>>>,
     pub(super) state: Arc<Mutex<ChatState>>,
+    pub(super) status_publisher: Arc<tokio::sync::Mutex<()>>,
     credentials: Arc<Credentials>,
     pub(super) runs: Arc<RunCoordinator>,
     pub(super) connect: Connect,
@@ -40,7 +41,7 @@ pub(super) struct Chat {
 
 #[derive(Default)]
 pub(super) struct ChatState {
-    open: bool,
+    pub(super) open: bool,
     pub(super) account: Option<Arc<ProviderAccount>>,
     pub(super) model: String,
     pub(super) context_bytes: usize,
@@ -89,6 +90,7 @@ impl Chat {
             id: conversation.session_id(),
             owner,
             persistent: conversation.storage.persistent(),
+            status_publisher: Arc::default(),
             state: Arc::new(Mutex::new(ChatState {
                 context_bytes: conversation.context_bytes(),
                 ..ChatState::default()
@@ -282,6 +284,7 @@ impl Chat {
     fn respond_to_tool(
         &self,
         run_id: &str,
+        call_id: u64,
         approve: bool,
         #[zbus(header)] header: Header<'_>,
     ) -> fdo::Result<bool> {
@@ -289,7 +292,9 @@ impl Chat {
         if !state.matches_run(run_id) {
             return Ok(false);
         }
-        Ok(state.phase.respond_to_tool(approve))
+        Ok(state
+            .phase
+            .respond_to_tool(crate::core::conversation::ToolCallId::new(call_id), approve))
     }
 
     #[zbus(out_args("run_id"))]
@@ -500,6 +505,7 @@ impl Chat {
     pub(super) async fn tool_requested(
         emitter: &SignalEmitter<'_>,
         run_id: &str,
+        call_id: u64,
         tool: &str,
         arguments: HashMap<String, OwnedVariant>,
     ) -> zbus::Result<()>;
@@ -507,6 +513,7 @@ impl Chat {
     pub(super) async fn tool_completed(
         emitter: &SignalEmitter<'_>,
         run_id: &str,
+        call_id: u64,
         tool: &str,
         success: bool,
     ) -> zbus::Result<()>;

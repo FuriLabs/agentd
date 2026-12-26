@@ -439,6 +439,50 @@ async fn assert_tool_history_failure(
 }
 
 #[tokio::test]
+async fn cancellation_after_authorization_reports_one_failed_completion_without_execution() {
+    use crate::core::conversation::ToolCallId;
+    use crate::engine::ports::tools::AuthorizationError;
+    struct CancelOnApproval(Arc<RunCoordinator>, Calls);
+    #[async_trait::async_trait]
+    impl ToolExecutor for CancelOnApproval {
+        async fn authorize(&mut self, _: &ToolRequest) -> Result<(), AuthorizationError> {
+            assert!(self.0.request_cancel(RunId::new(9)).unwrap());
+            Ok(())
+        }
+        async fn completed(&mut self, _: ToolCallId, success: bool) {
+            assert!(!success);
+            self.1.record();
+        }
+        fn execute(&mut self, _: &ToolRequest) -> ToolOutcome {
+            panic!("cancelled action ran")
+        }
+    }
+    let runs = Arc::new(RunCoordinator::default());
+    let completions = Calls::default();
+    let mut turn = input("Count");
+    turn.tools = Some(Box::new(CancelOnApproval(
+        runs.clone(),
+        completions.clone(),
+    )));
+    let mut chat = Conversation::new(
+        SessionId::new(8),
+        crate::tests::history::Records::default(),
+        Default::default(),
+    );
+    let result = chat
+        .send(
+            &runs,
+            RunId::new(9),
+            turn,
+            connect_to(FakeProvider::requesting_tool()),
+        )
+        .await;
+    assert!(matches!(result, Err(ConversationError::Cancelled)));
+    assert_eq!(completions.count(), 1);
+    assert!(chat.storage.0.iter().any(|record| matches!(record, HistoryEntry::Conversation {message: Message::ToolResult(result), ..} if matches!(result.outcome(), ToolOutcome::Failed(_)))));
+}
+
+#[tokio::test]
 async fn cancellation_after_the_tool_result_is_saved_skips_the_final_provider_call() {
     let coordinator = RunCoordinator::default();
     let session_id = SessionId::new(8);
