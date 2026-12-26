@@ -121,6 +121,70 @@ fn one_text_turn_round_trips_in_record_order() {
     assert_eq!(actual, expected);
 }
 
+#[tokio::test]
+async fn reopened_and_imported_tool_chains_share_only_the_question_and_answer() {
+    use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart};
+    use crate::engine::runs::RunCoordinator;
+    use crate::tests::history::{connect_to, input, tool_exchange};
+
+    struct FollowUp;
+
+    #[async_trait::async_trait]
+    impl Provider for FollowUp {
+        async fn complete(
+            &mut self,
+            messages: &[Message],
+        ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
+            assert_eq!(
+                messages,
+                [
+                    Message::User(vec![UserPart::Text("Check the notes\nOnly today's".into())]),
+                    Message::Assistant(vec![AssistantPart::Text("Checked".into())]),
+                    Message::User(vec![UserPart::Text("Anything else?".into())]),
+                ]
+            );
+            Ok(vec![ProviderReplyPart::Text("No".into())])
+        }
+    }
+
+    let workspace = TestWorkspace::new();
+    let session = SessionId::new(8);
+    let run = RunId::new(9);
+    let mut entries = vec![admitted(run, session)];
+    entries.extend(
+        tool_exchange(&[1, 42])
+            .into_iter()
+            .map(|message| conversation(session, run, message)),
+    );
+    entries.push(finished(run, session, RunOutcome::Completed));
+    let log: String = entries
+        .into_iter()
+        .zip(1..)
+        .map(|(entry, sequence)| encode_text(&history_record(sequence, entry)))
+        .collect();
+    fs::write(workspace.0.join("history.jsonl"), &log).unwrap();
+    let directory = fs::File::open(&workspace.0).unwrap();
+    let reopened = Transcript::open(session, Some(directory.into())).unwrap();
+    let mut imported = Transcript::open(session, None).unwrap();
+    imported
+        .import_history(reopened.storage.export().unwrap())
+        .unwrap();
+    let mut exported = fs::File::from(imported.storage.export().unwrap());
+    assert_eq!(std::io::read_to_string(&mut exported).unwrap(), log);
+    for mut chat in [reopened, imported] {
+        let answer = chat
+            .send(
+                &RunCoordinator::default(),
+                RunId::new(10),
+                input("Anything else?"),
+                connect_to(FollowUp),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer, "No");
+    }
+}
+
 #[test]
 fn tool_requests_and_results_round_trip_with_their_shared_id() {
     let session_id = SessionId::new(8);

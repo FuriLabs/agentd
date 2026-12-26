@@ -9,7 +9,7 @@ use crate::core::runs::{RunEvent, RunEventKind};
 use crate::engine::ports::history::HistoryWriteError;
 use crate::engine::ports::provider::ConnectionError;
 use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart};
-use crate::tests::history::{admitted, connect_to, conversation, finished, input};
+use crate::tests::history::{admitted, connect_to, conversation, finished, input, tool_exchange};
 
 struct Ephemeral;
 
@@ -107,6 +107,111 @@ fn exchange(history: &mut ConversationHistory, id: u128, prompt: &str, reply: &s
     ] {
         apply_record(history, entry);
     }
+}
+
+#[test]
+fn replay_keeps_only_the_amended_question_and_final_answer_for_up_to_ten_calls() {
+    for count in 0..=10 {
+        let mut history = ConversationHistory::default();
+        let ids = (1..=count).collect::<Vec<_>>();
+        replay_turn(&mut history, 1, tool_exchange(&ids), RunOutcome::Completed);
+        history.ensure_supported().unwrap();
+        let prompt = "Check the notes\nOnly today's";
+        assert_eq!(history.latest_exchange(), Some((prompt, "Checked")));
+        assert_eq!(history.context_bytes(), prompt.len() + "Checked".len());
+        assert_eq!(history.recent_messages(MAX_BYTES).len(), 2);
+        assert!(!format!("{:?}", history.summary_request()).contains("Private contents"));
+    }
+}
+
+fn replay_turn(
+    history: &mut ConversationHistory,
+    id: u128,
+    messages: Vec<Message>,
+    outcome: RunOutcome,
+) {
+    let session = SessionId::new(8);
+    let run = RunId::new(id);
+    apply_record(history, admitted(run, session));
+    for message in messages {
+        apply_record(history, conversation(session, run, message));
+    }
+    apply_record(history, finished(run, session, outcome));
+}
+
+#[test]
+fn malformed_completed_chains_do_not_fall_back_to_an_older_answer() {
+    let [prompt, amendment, call, result, answer]: [Message; 5] =
+        tool_exchange(&[1]).try_into().unwrap();
+    let other_result = tool_exchange(&[2]).remove(3);
+    let cases = [
+        vec![prompt.clone(), result.clone(), answer.clone()],
+        vec![prompt.clone(), call.clone(), other_result, answer.clone()],
+        vec![prompt.clone(), call.clone(), answer.clone()],
+        vec![prompt.clone(), call.clone(), result.clone()],
+        vec![
+            prompt.clone(),
+            call.clone(),
+            result.clone(),
+            amendment.clone(),
+            answer.clone(),
+        ],
+        vec![prompt.clone(), amendment.clone(), amendment, answer.clone()],
+        vec![
+            prompt.clone(),
+            answer.clone(),
+            call.clone(),
+            result.clone(),
+            answer.clone(),
+        ],
+        vec![prompt, call.clone(), call, result, answer],
+        tool_exchange(&[7, 7]),
+        tool_exchange(&(1..=11).collect::<Vec<_>>()),
+    ];
+    for messages in cases {
+        let mut history = ConversationHistory::default();
+        exchange(&mut history, 1, "Earlier", "Old reply");
+        replay_turn(&mut history, 2, messages, RunOutcome::Completed);
+        assert!(matches!(
+            history.ensure_supported(),
+            Err(ConversationError::UnsupportedHistory)
+        ));
+        assert_eq!(history.exchanges.len(), 1);
+    }
+}
+
+#[test]
+fn interrupted_and_cancelled_chains_never_cross_a_checkpoint_or_new_admission() {
+    let mut history = ConversationHistory::default();
+    let session = SessionId::new(8);
+    exchange(&mut history, 1, "Earlier", "Old reply");
+    for (id, length) in [(2, 3), (3, 4)] {
+        let run = RunId::new(id);
+        apply_record(&mut history, admitted(run, session));
+        for message in tool_exchange(&[1]).into_iter().take(length) {
+            apply_record(&mut history, conversation(session, run, message));
+        }
+    }
+    apply_record(
+        &mut history,
+        HistoryEntry::Summary {
+            session_id: session,
+            run_id: RunId::new(4),
+            text: "Previous work".into(),
+            keep: 0,
+        },
+    );
+    replay_turn(
+        &mut history,
+        5,
+        tool_exchange(&[1, 2]),
+        RunOutcome::Cancelled,
+    );
+    assert!(history.latest_exchange().is_none());
+    exchange(&mut history, 6, "Next", "New answer");
+    history.ensure_supported().unwrap();
+    assert_eq!(history.latest_exchange(), Some(("Next", "New answer")));
+    assert_eq!(history.exchanges.len(), 1);
 }
 
 #[test]

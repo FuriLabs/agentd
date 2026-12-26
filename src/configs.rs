@@ -21,6 +21,8 @@ pub mod context {
         or continue the work. Return only a concise summary under 300 words.";
 
     pub const MAX_REPLAY_PAIRS: usize = 512;
+    // Existing v1 transcripts must remain readable if the live limit is lowered.
+    pub const MAX_REPLAY_TOOL_CALLS: usize = 10;
     pub const MAX_REPLAY_BYTES: usize = MAX_BYTES * 2;
 
     pub const MAX_BYTES: usize = 32 * 1024;

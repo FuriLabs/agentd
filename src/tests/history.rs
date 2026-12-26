@@ -1,4 +1,6 @@
-use crate::core::conversation::Message;
+use crate::core::conversation::{
+    AssistantPart, Message, ToolCallId, ToolOutcome, ToolRequest, ToolResult, UserPart,
+};
 use crate::core::history::{HistoryEntry, HistoryRecord};
 use crate::engine::conversation::TurnInput;
 use crate::engine::ports::history::{HistoryWriteError, Journal};
@@ -54,4 +56,33 @@ pub(crate) fn conversation(session_id: SessionId, run_id: RunId, message: Messag
         run_id,
         message,
     }
+}
+
+pub(crate) fn tool_exchange(ids: &[u64]) -> Vec<Message> {
+    let mut messages = vec![
+        Message::User(vec![UserPart::Text("Check the notes".into())]),
+        Message::User(vec![UserPart::Text("Only today's".into())]),
+    ];
+    for &number in ids {
+        let id = ToolCallId::new(number);
+        let request = ToolRequest::new(
+            id,
+            "read".into(),
+            serde_json::Map::from_iter([("path".into(), "private.txt".into())]),
+        );
+        messages.push(Message::Assistant(vec![
+            AssistantPart::Text("Looking up the file".into()),
+            AssistantPart::ToolRequest(request),
+        ]));
+        let outcome = if number == 1 {
+            ToolOutcome::Failed("File missing".into())
+        } else {
+            ToolOutcome::Succeeded("Private contents".into())
+        };
+        messages.push(Message::ToolResult(ToolResult::new(id, outcome)));
+    }
+    messages.push(Message::Assistant(vec![AssistantPart::Text(
+        "Checked".into(),
+    )]));
+    messages
 }
