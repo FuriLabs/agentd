@@ -4,7 +4,7 @@ use crate::configs::files::{DEFAULT_LINES, MAX_LINES};
 use crate::configs::provider::MAX_CALL_ID_BYTES;
 use crate::core::conversation::{AssistantPart, Message, ToolOutcome, ToolRequest, UserPart};
 use crate::core::tools::Tool;
-use crate::engine::ports::provider::{ProviderError, ProviderReplyPart};
+use crate::engine::ports::provider::{CallIds, ProviderError, ProviderReplyPart};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
 
@@ -41,9 +41,9 @@ impl ProviderProtocol {
         model: &str,
         messages: &[Message],
         tools: &[Tool],
-        call_id: Option<&str>,
+        ids: &CallIds,
     ) -> Result<Value, ProviderError> {
-        let encoded = self.encode_messages(messages, call_id)?;
+        let encoded = self.encode_messages(messages, ids)?;
         let mut request = json!({"model":model,"stream":false});
         request["messages"] = Value::Array(encoded);
         if !tools.is_empty() {
@@ -61,15 +61,18 @@ impl ProviderProtocol {
         Ok(request)
     }
 
-    // The engine currently supports a single call, immediately followed by its result.
     fn encode_messages(
         self,
         messages: &[Message],
-        call_id: Option<&str>,
+        ids: &CallIds,
     ) -> Result<Vec<Value>, ProviderError> {
         let mut encoded = Vec::with_capacity(messages.len());
         let mut pending: Option<&ToolRequest> = None;
-        for (index, message) in messages.iter().enumerate() {
+        let mut seen = std::collections::HashSet::new();
+        for message in messages {
+            if pending.is_some() && !matches!(message, Message::ToolResult(_)) {
+                return Err(ProviderError::UnsupportedInput);
+            }
             let wire = match message {
                 Message::User(parts) => {
                     let mut content = String::new();
@@ -87,7 +90,7 @@ impl ProviderProtocol {
                         match part {
                             AssistantPart::Text(text) => content.push_str(text),
                             AssistantPart::ToolRequest(call)
-                                if pending.is_none() && index + 2 == messages.len() =>
+                                if pending.is_none() && seen.insert(call.id()) =>
                             {
                                 pending = Some(call)
                             }
@@ -96,8 +99,9 @@ impl ProviderProtocol {
                     }
                     let mut assistant = json!({"role":"assistant","content":content});
                     if let Some(call) = pending {
-                        assistant["tool_calls"] =
-                            Value::Array(vec![self.encode_call(call, call_id)?]);
+                        assistant["tool_calls"] = Value::Array(vec![
+                            self.encode_call(call, ids.get(&call.id()).map(String::as_str))?,
+                        ]);
                     }
                     assistant
                 }
@@ -107,7 +111,10 @@ impl ProviderProtocol {
                         .filter(|call| call.id() == result.id())
                         .ok_or(ProviderError::UnsupportedInput)?;
                     let mut output = match self {
-                        Self::OpenAiCompatible => json!({"role":"tool","tool_call_id":call_id}),
+                        Self::OpenAiCompatible => {
+                            let id = ids.get(&call.id()).ok_or(ProviderError::UnsupportedInput)?;
+                            json!({"role":"tool","tool_call_id":id})
+                        }
                         Self::Ollama => json!({"role":"tool","tool_name":call.name()}),
                     };
                     output["content"] = Value::String(match result.outcome() {
@@ -159,8 +166,13 @@ impl AssistantReply {
         self,
         protocol: ProviderProtocol,
         tools: &[Tool],
-    ) -> Result<(Vec<ProviderReplyPart>, Option<String>), ProviderError> {
-        if self.role != "assistant" {
+    ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
+        if self.role != "assistant"
+            || self
+                .content
+                .as_ref()
+                .is_some_and(|text| text.contains('\0'))
+        {
             return Err(ProviderError::InvalidReply);
         }
         let mut calls = self.tool_calls.unwrap_or_default();
@@ -178,18 +190,17 @@ impl AssistantReply {
             if parts.is_empty() {
                 return Err(ProviderError::InvalidReply);
             }
-            return Ok((parts, None));
+            return Ok(parts);
         };
-        let (request, id) = Self::decode_call(protocol, tools, call)?;
-        parts.push(request);
-        Ok((parts, id))
+        parts.push(Self::decode_call(protocol, tools, call)?);
+        Ok(parts)
     }
 
     fn decode_call(
         protocol: ProviderProtocol,
         tools: &[Tool],
         mut call: Value,
-    ) -> Result<(ProviderReplyPart, Option<String>), ProviderError> {
+    ) -> Result<ProviderReplyPart, ProviderError> {
         let name = call["function"]["name"]
             .as_str()
             .ok_or(ProviderError::InvalidReply)?;
@@ -226,10 +237,10 @@ impl AssistantReply {
         };
         tool.parse_arguments(&arguments)
             .ok_or(ProviderError::InvalidReply)?;
-        let request = ProviderReplyPart::ToolRequest {
+        Ok(ProviderReplyPart::ToolRequest {
+            external_id: id,
             name: tool.name().into(),
             arguments,
-        };
-        Ok((request, id))
+        })
     }
 }

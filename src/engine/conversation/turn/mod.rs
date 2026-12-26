@@ -5,12 +5,17 @@ use crate::core::conversation::{
 };
 use crate::core::history::HistoryEntry;
 use crate::engine::ports::history::Journal;
-use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart};
+use crate::engine::ports::provider::{CallIds, Provider, ProviderError, ProviderReplyPart};
 use crate::engine::ports::tools::ToolExecutor;
 use crate::engine::runs::{RunCancellation, RunEvent, RunEventKind, RunId, RunOutcome};
 
-/// One provider exchange with an optional, single-use tool executor.
+struct Reply {
+    parts: Vec<AssistantPart>,
+    external_id: Option<String>,
+}
+
 pub(super) struct Turn<'a, S> {
+    ids: CallIds,
     conversation: &'a mut Conversation<S>,
     run_id: RunId,
     provider: &'a mut dyn Provider,
@@ -25,6 +30,7 @@ impl<'a, S: Journal> Turn<'a, S> {
         provider: &'a mut dyn Provider,
     ) -> Self {
         Self {
+            ids: CallIds::new(),
             conversation,
             run_id,
             provider,
@@ -136,6 +142,7 @@ impl<'a, S: Journal> Turn<'a, S> {
         &mut self,
         parts: &[AssistantPart],
         request: &ToolRequest,
+        external_id: Option<String>,
         mut executor: Box<dyn ToolExecutor>,
         cancel: &RunCancellation<'_>,
     ) -> Result<Option<Message>, ConversationError> {
@@ -145,6 +152,9 @@ impl<'a, S: Journal> Turn<'a, S> {
             None,
         )
         .await?;
+        if let Some(id) = external_id {
+            self.ids.insert(request.id(), id);
+        }
         if cancel.is_requested() {
             return Ok(None);
         }
@@ -170,7 +180,7 @@ impl<'a, S: Journal> Turn<'a, S> {
         let Some(reply) = cancel.until_cancelled(self.reply(&messages)).await else {
             return Ok(RunOutcome::Cancelled);
         };
-        let parts = reply?;
+        let Reply { parts, external_id } = reply?;
         let amendment = self
             .take_amendment
             .take()
@@ -184,7 +194,10 @@ impl<'a, S: Journal> Turn<'a, S> {
             // Supersede the draft or proposed tool call before executing it.
             self.append_prompt(&mut messages, text, None).await?;
         } else if let (Some((_, executor)), Some(request)) = (executor, request) {
-            let Some(result) = self.execute_tool(&parts, request, executor, cancel).await? else {
+            let Some(result) = self
+                .execute_tool(&parts, request, external_id, executor, cancel)
+                .await?
+            else {
                 return Ok(RunOutcome::Cancelled);
             };
             messages.extend([Message::Assistant(parts), result]);
@@ -194,7 +207,7 @@ impl<'a, S: Journal> Turn<'a, S> {
         let Some(reply) = cancel.until_cancelled(self.reply(&messages)).await else {
             return Ok(RunOutcome::Cancelled);
         };
-        self.record_reply(reply?).await
+        self.record_reply(reply?.parts).await
     }
 
     async fn record_reply(
@@ -212,27 +225,34 @@ impl<'a, S: Journal> Turn<'a, S> {
         Ok(RunOutcome::Completed)
     }
 
-    async fn reply(&mut self, messages: &[Message]) -> Result<Vec<AssistantPart>, ProviderError> {
+    async fn reply(&mut self, messages: &[Message]) -> Result<Reply, ProviderError> {
         let (mut available_id, tools) = match &self.tool {
             Some((id, executor)) => (Some(*id), executor.tools()),
             None => (None, &[][..]),
         };
-        self.provider
-            .complete_with_tools(messages, tools)
-            .await?
-            .into_iter()
-            .map(|part| match part {
-                ProviderReplyPart::Text(text) => Ok(AssistantPart::Text(text)),
-                ProviderReplyPart::ToolRequest { name, arguments } => {
+        let reply = self
+            .provider
+            .complete_with_tools(messages, tools, &self.ids)
+            .await?;
+        let mut parts = Vec::with_capacity(reply.len());
+        let mut external_id = None;
+        for part in reply {
+            parts.push(match part {
+                ProviderReplyPart::Text(text) => AssistantPart::Text(text),
+                ProviderReplyPart::ToolRequest {
+                    name,
+                    arguments,
+                    external_id: wire_id,
+                } => {
+                    external_id = wire_id;
                     let id = available_id
                         .take()
                         .ok_or(ProviderError::UnexpectedToolRequest)?;
-                    Ok(AssistantPart::ToolRequest(ToolRequest::new(
-                        id, name, arguments,
-                    )))
+                    AssistantPart::ToolRequest(ToolRequest::new(id, name, arguments))
                 }
-            })
-            .collect()
+            });
+        }
+        Ok(Reply { parts, external_id })
     }
 }
 

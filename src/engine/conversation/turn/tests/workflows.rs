@@ -158,6 +158,7 @@ async fn a_follow_up_sends_selected_messages_without_saving_them_twice() {
 
 fn count_items_request() -> ProviderReplyPart {
     ProviderReplyPart::ToolRequest {
+        external_id: None,
         name: "count_items".into(),
         arguments: Map::from_iter([("items".into(), serde_json::json!(["tea", "coffee"]))]),
     }

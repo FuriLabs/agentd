@@ -11,7 +11,7 @@ use crate::core::{context::ContextField, conversation::Message, tools::Tool};
 use crate::engine::{
     conversation::{Conversation, ConversationError, TurnInput},
     ports::{
-        provider::{Provider, ProviderError, ProviderReplyPart, TextSink},
+        provider::{CallIds, Provider, ProviderError, ProviderReplyPart, TextSink},
         tools::ToolExecutor,
     },
     runs::RunId,
@@ -193,12 +193,15 @@ impl Provider for ObservedProvider {
         &mut self,
         messages: &[Message],
         tools: &[Tool],
+        ids: &CallIds,
     ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
         let _ = self.events.send(Event::Activity(Activity::Thinking)).await;
         if !tools.is_empty() {
-            return self.inner.complete_with_tools(messages, tools).await;
+            return self.inner.complete_with_tools(messages, tools, ids).await;
         }
-        self.inner.stream_text(messages, &mut self.events).await
+        self.inner
+            .stream_text(messages, ids, &mut self.events)
+            .await
     }
 }
 

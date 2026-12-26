@@ -4,6 +4,7 @@ use serde::{Deserialize, de::IgnoredAny};
 
 use crate::core::conversation::Message;
 use crate::core::tools::Tool;
+use crate::engine::ports::provider::CallIds;
 use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart};
 
 use super::{ProviderProtocol, chat::AssistantReply, chat_client::ChatClient};
@@ -32,16 +33,18 @@ impl Provider for OllamaProvider {
         &mut self,
         messages: &[Message],
     ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
-        self.complete_with_tools(messages, &[]).await
+        self.complete_with_tools(messages, &[], &CallIds::new())
+            .await
     }
 
     async fn complete_with_tools(
         &mut self,
         messages: &[Message],
         tools: &[Tool],
+        ids: &CallIds,
     ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
         let protocol = ProviderProtocol::Ollama;
-        let request = protocol.chat_request(&self.model, messages, tools, None)?;
+        let request = protocol.chat_request(&self.model, messages, tools, ids)?;
         let reply: ChatResponse = self
             .client
             .post_json(self.endpoint.as_str(), &request, None)
@@ -49,8 +52,7 @@ impl Provider for OllamaProvider {
         if reply.error.is_some() || !reply.done || reply.done_reason.as_deref() == Some("length") {
             return Err(ProviderError::InvalidReply);
         }
-        let (parts, _) = reply.message.into_parts(protocol, tools)?;
-        Ok(parts)
+        reply.message.into_parts(protocol, tools)
     }
 }
 

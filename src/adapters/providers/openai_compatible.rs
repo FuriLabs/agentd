@@ -10,7 +10,9 @@ use zeroize::Zeroizing;
 
 use crate::core::conversation::Message;
 use crate::core::tools::Tool;
-use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart, TextSink};
+use crate::engine::ports::provider::{
+    CallIds, Provider, ProviderError, ProviderReplyPart, TextSink,
+};
 
 use super::{ProviderProtocol, chat::AssistantReply, chat_client::ChatClient};
 
@@ -20,8 +22,6 @@ pub struct OpenAiCompatibleProvider {
     client: ChatClient,
     endpoint: Url,
     model: String,
-    // The current turn allows exactly one call and one immediate follow-up.
-    pending_call_id: Option<String>,
 }
 
 impl OpenAiCompatibleProvider {
@@ -54,7 +54,6 @@ impl OpenAiCompatibleProvider {
             client,
             endpoint,
             model,
-            pending_call_id: None,
         })
     }
 
@@ -93,15 +92,11 @@ impl Provider for OpenAiCompatibleProvider {
     async fn stream_text(
         &mut self,
         messages: &[Message],
+        ids: &CallIds,
         sink: &mut dyn TextSink,
     ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
         let protocol = ProviderProtocol::OpenAiCompatible;
-        let mut request = protocol.chat_request(
-            &self.model,
-            messages,
-            &[],
-            self.pending_call_id.take().as_deref(),
-        )?;
+        let mut request = protocol.chat_request(&self.model, messages, &[], ids)?;
         request["stream"] = true.into();
         let response = self
             .client
@@ -113,35 +108,30 @@ impl Provider for OpenAiCompatibleProvider {
         }
         // Some compatible endpoints return a single JSON response even with stream=true.
         let reply: ChatResponse = ChatClient::read_json_response(response).await?;
-        Ok(reply.into_message()?.into_parts(protocol, &[])?.0)
+        reply.into_message()?.into_parts(protocol, &[])
     }
 
     async fn complete(
         &mut self,
         messages: &[Message],
     ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
-        self.complete_with_tools(messages, &[]).await
+        self.complete_with_tools(messages, &[], &CallIds::new())
+            .await
     }
 
     async fn complete_with_tools(
         &mut self,
         messages: &[Message],
         tools: &[Tool],
+        ids: &CallIds,
     ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
         let protocol = ProviderProtocol::OpenAiCompatible;
-        let request = protocol.chat_request(
-            &self.model,
-            messages,
-            tools,
-            self.pending_call_id.take().as_deref(),
-        )?;
+        let request = protocol.chat_request(&self.model, messages, tools, ids)?;
         let reply: ChatResponse = self
             .client
             .post_json(self.endpoint.clone(), &request, self.authorization.clone())
             .await?;
-        let (parts, call_id) = reply.into_message()?.into_parts(protocol, tools)?;
-        self.pending_call_id = call_id;
-        Ok(parts)
+        reply.into_message()?.into_parts(protocol, tools)
     }
 }
 

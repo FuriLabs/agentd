@@ -46,6 +46,52 @@ async fn ping_checks_the_exact_endpoint_without_sending_credentials() {
 }
 
 #[test]
+fn openai_pairs_results_by_local_id_even_when_wire_ids_repeat() {
+    use crate::core::conversation::ToolCallId;
+    use crate::engine::ports::provider::CallIds;
+    let protocol = ProviderProtocol::OpenAiCompatible;
+    let mut messages = crate::tests::history::tool_exchange(&[1, 42]);
+    messages.pop();
+    assert!(
+        protocol
+            .chat_request("model", &messages, &[], &CallIds::new())
+            .is_err()
+    );
+    for second in ["call_0", "call_1"] {
+        let ids = CallIds::from([
+            (ToolCallId::new(1), "call_0".into()),
+            (ToolCallId::new(42), second.into()),
+        ]);
+        let body = protocol
+            .chat_request("model", &messages, &[], &ids)
+            .unwrap();
+        for (index, id) in [(2, "call_0"), (4, second)] {
+            assert_eq!(body["messages"][index]["tool_calls"][0]["id"], id);
+            assert_eq!(body["messages"][index + 1]["tool_call_id"], id);
+        }
+        let mut invalid = messages.clone();
+        invalid.insert(3, messages[0].clone());
+        assert!(protocol.chat_request("model", &invalid, &[], &ids).is_err());
+    }
+}
+
+#[test]
+fn ollama_encodes_each_tool_result_next_to_its_request() {
+    let mut messages = crate::tests::history::tool_exchange(&[1, 42]);
+    messages.pop();
+    let body = ProviderProtocol::Ollama
+        .chat_request("model", &messages, &[], &Default::default())
+        .unwrap();
+    for index in [2, 4] {
+        assert_eq!(
+            body["messages"][index]["tool_calls"][0]["function"]["arguments"]["path"],
+            "private.txt"
+        );
+        assert_eq!(body["messages"][index + 1]["tool_name"], "read");
+    }
+}
+
+#[test]
 fn invalid_or_ungranted_calls_fail_before_execution() {
     let read = json!({"function":{"name":"read","arguments":{"path":"notes"}}});
     for (calls, error) in [
@@ -109,7 +155,7 @@ fn writable_grant_advertises_strict_schemas_and_no_deferred_tools() {
     .unwrap();
     use crate::engine::ports::tools::ToolExecutor;
     let request = ProviderProtocol::Ollama
-        .chat_request("model", &[], workspace.tools(), None)
+        .chat_request("model", &[], workspace.tools(), &Default::default())
         .unwrap();
     let tools = request["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 4);

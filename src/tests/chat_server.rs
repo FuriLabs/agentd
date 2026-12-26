@@ -23,17 +23,32 @@ pub(crate) fn serve_chat(
     (port, server)
 }
 
-pub(crate) fn serve_tool_turn(
+pub(crate) fn serve_tool_turn<const N: usize>(
     path: &'static str,
-    replies: [Value; 2],
+    replies: [Value; N],
 ) -> (u16, JoinHandle<Vec<Value>>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
         replies
             .into_iter()
             .map(|reply| {
-                let (mut socket, _) = listener.accept().unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "missing provider request"
+                            );
+                            thread::park_timeout(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("provider accept: {error}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
                 respond(&mut socket, path, None, "200 OK", &reply.to_string())
             })
             .collect()

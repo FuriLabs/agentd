@@ -44,6 +44,7 @@ impl FakeProvider {
         Self {
             calls: Calls::default(),
             response: Ok(ProviderReplyPart::ToolRequest {
+                external_id: None,
                 name: "count_items".into(),
                 arguments: Default::default(),
             }),
