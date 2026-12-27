@@ -92,6 +92,7 @@ impl Replay {
 #[derive(Default)]
 pub struct ConversationHistory {
     pub(super) sequence: u64,
+    highest_call_id: u64,
     active: Option<(RunId, Replay)>,
     pub(super) exchanges: VecDeque<(String, String)>,
     exchange_bytes: usize,
@@ -172,11 +173,27 @@ impl ConversationHistory {
     }
 
     fn push_message(&mut self, run_id: RunId, message: Message) {
+        // Imported IDs need not follow the journal sequence, even in interrupted turns.
+        if let Message::Assistant(parts) = &message {
+            for part in parts {
+                if let AssistantPart::ToolRequest(call) = part {
+                    self.highest_call_id = self.highest_call_id.max(call.id().as_u64());
+                }
+            }
+        }
         if let Some((run, phase)) = &mut self.active
             && *run == run_id
         {
             *phase = std::mem::replace(phase, Replay::Invalid).advance(message);
         }
+    }
+
+    pub(super) fn next_call_id(&self) -> Result<ToolCallId, ConversationError> {
+        self.highest_call_id
+            .max(self.sequence)
+            .checked_add(1)
+            .map(ToolCallId::new)
+            .ok_or(ConversationError::CallIdExhausted)
     }
 
     // Unsupported exchanges remain available for export.

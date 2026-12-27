@@ -13,7 +13,7 @@ use crate::core::{
     tools::Tool,
 };
 use crate::engine::{
-    conversation::{Conversation, ConversationError, TurnInput},
+    conversation::{Conversation, ConversationError, ToolGrant, TurnInput},
     ports::{
         provider::{CallIds, Provider, ProviderError, ProviderReplyPart, TextSink},
         tools::ToolExecutor,
@@ -305,7 +305,7 @@ impl Chat {
             share_history,
             model: model.to_owned(),
             context: fields,
-            tools,
+            tools: tools.and_then(|executor| ToolGrant::new(executor, 1)),
             take_amendment: Some(Box::new(move || state.lock().ok()?.phase.take_amendment())),
         })
     }

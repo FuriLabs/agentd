@@ -48,8 +48,24 @@ pub struct TurnInput {
     pub share_history: bool,
     pub context: Vec<ContextField>,
     /// Exists only until this turn finishes. Never restored from history.
-    pub tools: Option<Box<dyn ToolExecutor>>,
+    pub tools: Option<ToolGrant>,
     pub(crate) take_amendment: Option<TakeAmendment>,
+}
+
+pub struct ToolGrant {
+    executor: Box<dyn ToolExecutor>,
+    remaining: u32,
+}
+
+impl ToolGrant {
+    pub fn new(executor: Box<dyn ToolExecutor>, limit: u32) -> Option<Self> {
+        (1..=crate::configs::runs::MAX_TOOL_CALLS)
+            .contains(&limit)
+            .then_some(Self {
+                executor,
+                remaining: limit,
+            })
+    }
 }
 
 impl TurnInput {

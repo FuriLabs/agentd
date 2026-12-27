@@ -233,7 +233,7 @@ async fn read_notes(
     };
     let mut chat = Conversation::new(SessionId::new(1), Records::default(), Default::default());
     let mut turn = input("Read notes");
-    turn.tools = Some(Box::new(workspace));
+    turn.tools = crate::engine::conversation::ToolGrant::new(Box::new(workspace), 1);
     let reply = chat
         .send(
             &RunCoordinator::default(),

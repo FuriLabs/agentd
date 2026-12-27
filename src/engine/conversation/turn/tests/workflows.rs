@@ -10,7 +10,7 @@ use crate::core::conversation::{
     AssistantPart, Message, ToolCallId, ToolOutcome, ToolRequest, ToolResult, UserPart,
 };
 use crate::core::history::HistoryEntry;
-use crate::engine::conversation::Conversation;
+use crate::engine::conversation::{Conversation, ToolGrant};
 use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart};
 use crate::engine::ports::tools::ToolExecutor;
 use crate::engine::runs::{RunCoordinator, RunEvent, RunEventKind, RunId, RunOutcome, SessionId};
@@ -179,10 +179,138 @@ impl ToolExecutor for CountItems {
 }
 
 #[tokio::test]
+async fn sequential_calls_keep_every_pair_and_stop_at_the_answer() {
+    for count in [2, 10] {
+        let mut replies = vec![vec![count_items_request()]; count];
+        replies.push(vec![ProviderReplyPart::Text("Done".into())]);
+        let provider = FakeProvider::new(replies);
+        let requests = provider.requests.clone();
+        let tool = CountItems::default();
+        let calls = tool.requests.clone();
+        let mut turn = input("Count");
+        turn.tools = ToolGrant::new(Box::new(tool), 10);
+        let mut chat = Conversation::new(SessionId::new(8), Records::default(), Default::default());
+        let result = chat
+            .send(
+                &RunCoordinator::default(),
+                RunId::new(9),
+                turn,
+                connect_to(provider),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, "Done");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), count);
+        assert!(calls.windows(2).all(|pair| pair[0].id() != pair[1].id()));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), count + 1);
+        for (step, messages) in requests.iter().enumerate() {
+            assert_eq!(messages.len(), 1 + step * 2);
+            for (pair, call) in messages[1..].as_chunks::<2>().0.iter().zip(calls.iter()) {
+                assert_eq!(
+                    pair[0],
+                    Message::Assistant(vec![AssistantPart::ToolRequest(call.clone())])
+                );
+                assert_eq!(
+                    pair[1],
+                    Message::ToolResult(ToolResult::new(
+                        call.id(),
+                        ToolOutcome::Succeeded("2".into())
+                    ))
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_proposal_over_the_transient_limit_is_never_executed_or_saved() {
+    let provider = FakeProvider::new([
+        vec![count_items_request()],
+        vec![
+            ProviderReplyPart::Text("x".repeat(512 * 1024)),
+            count_items_request(),
+        ],
+        vec![ProviderReplyPart::Text("Only one completed".into())],
+    ]);
+    let requests = provider.requests.clone();
+    let tool = CountItems::default();
+    let calls = tool.requests.clone();
+    let mut turn = input("Count");
+    turn.tools = ToolGrant::new(Box::new(tool), 3);
+    let mut chat = Conversation::new(SessionId::new(8), Records::default(), Default::default());
+    let result = chat
+        .send(
+            &RunCoordinator::default(),
+            RunId::new(9),
+            turn,
+            connect_to(provider),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, "Only one completed");
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert_eq!(chat.storage.0.len(), 6);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests[2].len(), 4);
+    assert!(
+        matches!(&requests[2][3], Message::User(parts) if matches!(&parts[..], [UserPart::Text(text)] if text.contains("limit")))
+    );
+}
+
+#[tokio::test]
+async fn amendments_preserve_the_workspace_and_do_not_execute_the_draft() {
+    let provider = FakeProvider::new([
+        vec![count_items_request()],
+        vec![count_items_request()],
+        vec![ProviderReplyPart::Text("Two.".into())],
+    ]);
+    let requests = provider.requests.clone();
+    let tool = CountItems::default();
+    let calls = tool.requests.clone();
+    let mut turn = input("Count");
+    turn.tools = ToolGrant::new(Box::new(tool), 1);
+    turn.take_amendment = Some(Box::new(|| Some("Only drinks".into())));
+    let mut chat = Conversation::new(SessionId::new(8), Records::default(), Default::default());
+    let result = chat
+        .send(
+            &RunCoordinator::default(),
+            RunId::new(9),
+            turn,
+            connect_to(provider),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, "Two.");
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        requests.lock().unwrap()[1],
+        [
+            Message::User(vec![UserPart::Text("Count".into())]),
+            Message::User(vec![UserPart::Text("Only drinks".into())]),
+        ]
+    );
+}
+
+#[test]
+fn tool_grants_do_not_reduce_the_prompt_or_amendment_budget() {
+    let chat = Conversation::new(SessionId::new(8), Records::default(), Default::default());
+    let mut turn = input("hi");
+    let budget = chat.amendment_budget(&turn).unwrap();
+    turn.tools = ToolGrant::new(Box::new(CountItems::default()), 1);
+    assert_eq!(chat.amendment_budget(&turn).unwrap(), budget);
+    turn.prompt = "é".repeat(16 * 1024);
+    assert_eq!(chat.amendment_budget(&turn).unwrap(), 0);
+    turn.prompt.push('x');
+    assert!(chat.amendment_budget(&turn).is_err());
+}
+
+#[tokio::test]
 async fn one_tool_call_returns_its_saved_result_in_order() {
     let session_id = SessionId::new(8);
     let run_id = RunId::new(9);
-    let call_id = ToolCallId::new(1);
+    let call_id = ToolCallId::new(3);
     let prompt = "Count the items.";
     let coordinator = RunCoordinator::default();
     let provider = FakeProvider::new([
@@ -196,7 +324,7 @@ async fn one_tool_call_returns_its_saved_result_in_order() {
     let tool = CountItems::default();
     let tool_requests = tool.requests.clone();
     let mut turn = input(prompt);
-    turn.tools = Some(Box::new(tool));
+    turn.tools = ToolGrant::new(Box::new(tool), 1);
     let mut chat = Conversation::new(session_id, Records::default(), Default::default());
 
     let outcome = chat

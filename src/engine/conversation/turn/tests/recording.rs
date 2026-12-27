@@ -2,7 +2,9 @@
 
 use crate::core::conversation::{AssistantPart, Message, ToolOutcome, ToolRequest};
 use crate::core::history::{HistoryEntry, HistoryRecord};
-use crate::engine::conversation::{Conversation, ConversationError, HistoryStage, TurnInput};
+use crate::engine::conversation::{
+    Conversation, ConversationError, HistoryStage, ToolGrant, TurnInput,
+};
 use crate::engine::ports::history::{HistoryWriteError, Journal};
 use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart};
 use crate::engine::ports::tools::ToolExecutor;
@@ -66,7 +68,7 @@ struct CountingTool(Calls);
 fn counting_turn() -> (TurnInput, Calls) {
     let calls = Calls::default();
     let mut turn = input("Count the items.");
-    turn.tools = Some(Box::new(CountingTool(calls.clone())));
+    turn.tools = ToolGrant::new(Box::new(CountingTool(calls.clone())), 1);
     (turn, calls)
 }
 
@@ -460,10 +462,10 @@ async fn cancellation_after_authorization_reports_one_failed_completion_without_
     let runs = Arc::new(RunCoordinator::default());
     let completions = Calls::default();
     let mut turn = input("Count");
-    turn.tools = Some(Box::new(CancelOnApproval(
-        runs.clone(),
-        completions.clone(),
-    )));
+    turn.tools = ToolGrant::new(
+        Box::new(CancelOnApproval(runs.clone(), completions.clone())),
+        1,
+    );
     let mut chat = Conversation::new(
         SessionId::new(8),
         crate::tests::history::Records::default(),

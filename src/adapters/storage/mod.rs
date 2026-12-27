@@ -174,6 +174,11 @@ impl Transcript {
 }
 
 impl Journal for Transcript {
+    fn validate(&self, record: &HistoryRecord) -> Result<(), HistoryWriteError> {
+        RecordEnvelope::encode(record, LINE_LIMIT)
+            .map(drop)
+            .map_err(|error| HistoryWriteError::Encoding(Box::new(error)))
+    }
     fn persistent(&self) -> bool {
         matches!(self, Self::File(_))
     }

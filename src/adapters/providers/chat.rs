@@ -119,7 +119,9 @@ impl ProviderProtocol {
                     };
                     output["content"] = Value::String(match result.outcome() {
                         ToolOutcome::Succeeded(text) => text.clone(),
-                        ToolOutcome::Failed(reason) => format!("Error: {reason}"),
+                        ToolOutcome::Failed(reason) | ToolOutcome::Uncertain(reason) => {
+                            format!("Error: {reason}")
+                        }
                     });
                     output
                 }

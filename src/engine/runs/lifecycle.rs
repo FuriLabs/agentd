@@ -21,6 +21,16 @@ pub type RunResult<'a, W> =
 pub struct RunCancellation<'a>(&'a RunProgress);
 
 impl RunCancellation<'_> {
+    // Claim the final journal writes before acknowledging success to the client.
+    pub(crate) fn begin_finalization(&self) -> bool {
+        let mut phase = self.0.lock_phase();
+        if *phase != RunStatus::Working {
+            return false;
+        }
+        *phase = RunStatus::CleaningUp;
+        true
+    }
+
     pub(crate) fn worker_token(&self) -> CancellationToken {
         self.0.cancel.child_token()
     }

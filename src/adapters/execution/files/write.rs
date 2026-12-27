@@ -57,7 +57,7 @@ impl Workspace {
             let _ = fs::unlinkat(&directory, temporary.as_str(), AtFlags::empty());
             return Err(error);
         }
-        directory.sync_all()?;
+        directory.sync_all().map_err(WorkspaceError::Published)?;
         Ok(())
     }
 }

@@ -91,6 +91,7 @@ impl ToolExecutor for Workspace {
     fn execute(&mut self, request: &ToolRequest) -> ToolOutcome {
         match self.dispatch(request) {
             Ok(result) => ToolOutcome::Succeeded(result),
+            Err(error @ WorkspaceError::Published(_)) => ToolOutcome::Uncertain(error.to_string()),
             Err(error) => ToolOutcome::Failed(error.to_string()),
         }
     }

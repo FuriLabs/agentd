@@ -228,7 +228,9 @@ impl<'a> ConversationPayload<'a> {
             Message::ToolResult(result) => {
                 let (status, output) = match result.outcome() {
                     ToolOutcome::Succeeded(output) => (ToolStatus::Succeeded, output),
-                    ToolOutcome::Failed(output) => (ToolStatus::Failed, output),
+                    ToolOutcome::Failed(output) | ToolOutcome::Uncertain(output) => {
+                        (ToolStatus::Failed, output)
+                    }
                 };
                 Ok(Self::ToolResult {
                     call_id: DecimalId(result.id().as_u64()),

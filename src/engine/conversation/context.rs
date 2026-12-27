@@ -92,10 +92,7 @@ impl<S: Journal> Conversation<S> {
             retained.insert(label.to_owned(), text.to_owned());
         }
         let reference = Self::serialize_reference(&fields)?;
-        let mut bytes = input.prompt.len() + reference.as_ref().map_or(0, String::len);
-        if input.tools.is_some() {
-            bytes += crate::configs::files::MAX_RESULT_BYTES;
-        }
+        let bytes = input.prompt.len() + reference.as_ref().map_or(0, String::len);
         if bytes > MAX_BYTES {
             return Err(ConversationError::TooLarge);
         }

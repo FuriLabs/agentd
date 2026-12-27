@@ -13,14 +13,18 @@ impl<S: Journal> Conversation<S> {
     ) -> Result<(), ConversationError> {
         self.append_record(entry, context)
             .await
-            .map_err(|error| ConversationError::History { stage, error })
+            .map_err(|error| match error {
+                HistoryWriteError::Encoding(_) if !self.requires_reopen => {
+                    ConversationError::RecordRejected(error)
+                }
+                _ => ConversationError::History { stage, error },
+            })
     }
 
-    pub(super) async fn append_record(
-        &mut self,
+    pub(super) fn next_record(
+        &self,
         entry: HistoryEntry,
-        mut context: Option<&mut PreparedContext>,
-    ) -> Result<(), HistoryWriteError> {
+    ) -> Result<HistoryRecord, HistoryWriteError> {
         let sequence = self
             .history
             .sequence
@@ -31,12 +35,21 @@ impl<S: Journal> Conversation<S> {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let mut record = HistoryRecord::new(sequence, time, entry);
+        Ok(HistoryRecord::new(sequence, time, entry))
+    }
+
+    pub(super) async fn append_record(
+        &mut self,
+        entry: HistoryEntry,
+        mut context: Option<&mut PreparedContext>,
+    ) -> Result<(), HistoryWriteError> {
+        let mut record = self.next_record(entry)?;
         if let Some(context) = context.as_deref_mut() {
             record.context = std::mem::take(&mut context.persistent_context)
                 .into_iter()
                 .collect();
         }
+        self.storage.validate(&record)?;
         // If either append or replay fails, disk and memory may disagree.
         self.requires_reopen = true;
         self.storage.append(&record).await?;

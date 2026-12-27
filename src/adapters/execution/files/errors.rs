@@ -2,6 +2,8 @@ use std::io;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum WorkspaceError {
+    #[error("file published but directory sync failed: {0}")]
+    Published(#[source] io::Error),
     #[error("tool unavailable for this workspace")]
     Unavailable,
     #[error("invalid tool arguments")]

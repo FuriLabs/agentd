@@ -215,6 +215,29 @@ fn interrupted_and_cancelled_chains_never_cross_a_checkpoint_or_new_admission() 
 }
 
 #[test]
+fn imported_call_ids_survive_interrupted_turns_and_never_wrap() {
+    let mut history = ConversationHistory::default();
+    replay_turn(
+        &mut history,
+        1,
+        tool_exchange(&[100]),
+        RunOutcome::Cancelled,
+    );
+    assert_eq!(history.next_call_id().unwrap().as_u64(), 101);
+    replay_turn(
+        &mut history,
+        2,
+        tool_exchange(&[u64::MAX]),
+        RunOutcome::Completed,
+    );
+    assert!(matches!(
+        history.next_call_id(),
+        Err(ConversationError::CallIdExhausted)
+    ));
+    history.ensure_supported().unwrap();
+}
+
+#[test]
 fn completed_exchanges_survive_failed_and_interrupted_turns() {
     let mut history = ConversationHistory::default();
     exchange(&mut history, 1, "Old", "Old reply");

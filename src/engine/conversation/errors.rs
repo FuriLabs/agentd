@@ -5,6 +5,12 @@ use std::fmt;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConversationError {
+    #[error("no tool call IDs remaining")]
+    CallIdExhausted,
+    #[error("tool authorization failed: {0}")]
+    Authorization(#[from] crate::engine::ports::tools::AuthorizationError),
+    #[error("record cannot be encoded: {0}")]
+    RecordRejected(#[source] HistoryWriteError),
     #[error("sharing saved history and retained context requires approval")]
     SharingRequired,
     #[error("invalid context label, text or lifetime")]

@@ -1,13 +1,17 @@
 //! Record each action before starting the next one. A failed write stops the turn.
-use super::{Conversation, ConversationError, HistoryStage, PreparedContext, TakeAmendment};
+use super::{
+    Conversation, ConversationError, HistoryStage, PreparedContext, TakeAmendment, ToolGrant,
+};
+mod budget;
 use crate::core::conversation::{
     AssistantPart, Message, ToolCallId, ToolOutcome, ToolRequest, ToolResult, UserPart,
 };
 use crate::core::history::HistoryEntry;
 use crate::engine::ports::history::Journal;
 use crate::engine::ports::provider::{CallIds, Provider, ProviderError, ProviderReplyPart};
-use crate::engine::ports::tools::ToolExecutor;
+use crate::engine::ports::tools::{AuthorizationError, ToolExecutor};
 use crate::engine::runs::{RunCancellation, RunEvent, RunEventKind, RunId, RunOutcome};
+use budget::ToolBudget;
 
 struct Reply {
     parts: Vec<AssistantPart>,
@@ -17,6 +21,27 @@ struct Reply {
 struct StepFinalizer {
     id: ToolCallId,
     outcome: ToolOutcome,
+}
+
+impl ToolGrant {
+    async fn execute(
+        mut self,
+        request: &ToolRequest,
+        cancel: &RunCancellation<'_>,
+    ) -> Result<(Self, ToolOutcome), tokio::task::JoinError> {
+        let request = request.clone();
+        let token = cancel.worker_token();
+        tokio::task::spawn_blocking(move || {
+            // Cancellation can arrive while this task waits for a worker.
+            let outcome = if token.is_cancelled() {
+                ToolOutcome::Failed("cancelled".into())
+            } else {
+                self.executor.execute(&request)
+            };
+            (self, outcome)
+        })
+        .await
+    }
 }
 
 impl StepFinalizer {
@@ -40,7 +65,8 @@ pub(super) struct Turn<'a, S> {
     conversation: &'a mut Conversation<S>,
     run_id: RunId,
     provider: &'a mut dyn Provider,
-    tool: Option<(ToolCallId, Box<dyn ToolExecutor>)>,
+    grant: Option<ToolGrant>,
+    budget: ToolBudget,
     take_amendment: Option<TakeAmendment>,
 }
 
@@ -55,22 +81,19 @@ impl<'a, S: Journal> Turn<'a, S> {
             conversation,
             run_id,
             provider,
-            tool: None,
+            grant: None,
+            budget: ToolBudget::default(),
             take_amendment: None,
         }
     }
 
     pub(super) fn with_options(
         mut self,
-        tools: Option<Box<dyn ToolExecutor>>,
+        tools: Option<ToolGrant>,
         take_amendment: Option<TakeAmendment>,
     ) -> Self {
         self.take_amendment = take_amendment;
-        self.tool = tools.map(|executor| {
-            // The next admission sequence is unique across reopenings.
-            let sequence = self.conversation.history.sequence.saturating_add(1);
-            (ToolCallId::new(sequence), executor)
-        });
+        self.grant = tools;
         self
     }
 
@@ -104,7 +127,12 @@ impl<'a, S: Journal> Turn<'a, S> {
                 return Err(provider_error.into());
             }
             // Never append a failure event after an unacknowledged write.
-            Err(error) => return Err(error),
+            Err(error @ ConversationError::History { .. }) => return Err(error),
+            Err(error) => {
+                self.record_event(HistoryStage::FinalOutcome, RunEventKind::Failed)
+                    .await?;
+                return Err(error);
+            }
         };
         if outcome == RunOutcome::Cancelled {
             self.record_event(
@@ -164,9 +192,9 @@ impl<'a, S: Journal> Turn<'a, S> {
         parts: &[AssistantPart],
         request: &ToolRequest,
         external_id: Option<String>,
-        mut executor: Box<dyn ToolExecutor>,
+        mut grant: ToolGrant,
         cancel: &RunCancellation<'_>,
-    ) -> Result<Option<Message>, ConversationError> {
+    ) -> Result<Message, ConversationError> {
         self.record_message(
             HistoryStage::ToolRequest,
             Message::Assistant(parts.to_vec()),
@@ -176,56 +204,46 @@ impl<'a, S: Journal> Turn<'a, S> {
         if let Some(id) = external_id {
             self.ids.insert(request.id(), id);
         }
+        grant.remaining -= 1;
         let authorization = if cancel.is_requested() {
             Ok(())
         } else {
-            executor.authorize(request).await
+            grant.executor.authorize(request).await
         };
-        let outcome = match authorization {
-            Err(error) => ToolOutcome::Failed(error.to_string()),
-            Ok(()) if cancel.is_requested() => ToolOutcome::Failed("cancelled".into()),
-            Ok(()) => {
-                let work_request = request.clone();
-                let token = cancel.worker_token();
-                let work = tokio::task::spawn_blocking(move || {
-                    let outcome = if token.is_cancelled() {
-                        ToolOutcome::Failed("cancelled".into())
-                    } else {
-                        executor.execute(&work_request)
-                    };
-                    (executor, outcome)
-                })
-                .await;
-                match work {
-                    Ok((returned, outcome)) => {
-                        executor = returned;
-                        outcome
-                    }
-                    Err(error) => {
-                        let result = ToolResult::new(
-                            request.id(),
-                            ToolOutcome::Failed("tool outcome unknown".into()),
-                        );
-                        self.record_message(
-                            HistoryStage::ToolResult,
-                            Message::ToolResult(result),
-                            None,
-                        )
-                        .await?;
-                        self.record_event(HistoryStage::FinalOutcome, RunEventKind::Failed)
-                            .await?;
-                        return Err(error.into());
-                    }
-                }
+        let work = match &authorization {
+            Err(error) => Ok((grant, ToolOutcome::Failed(error.to_string()))),
+            Ok(()) if cancel.is_requested() => Ok((grant, ToolOutcome::Failed("cancelled".into()))),
+            Ok(()) => grant.execute(request, cancel).await,
+        };
+        let (mut grant, outcome) = match work {
+            Ok(step) => step,
+            Err(error) => {
+                // The executor was lost. The progress drain closes the outstanding signal.
+                let result = ToolResult::new(
+                    request.id(),
+                    ToolOutcome::Failed("tool outcome unknown".into()),
+                );
+                self.record_message(HistoryStage::ToolResult, Message::ToolResult(result), None)
+                    .await?;
+                return Err(error.into());
             }
         };
+        let uncertain = matches!(outcome, ToolOutcome::Uncertain(_));
+        self.budget.charge_result(&outcome);
         let result = StepFinalizer {
             id: request.id(),
             outcome,
         }
-        .finish(self, executor.as_mut())
+        .finish(self, grant.executor.as_mut())
         .await?;
-        Ok((!cancel.is_requested()).then_some(result))
+        if !cancel.is_requested() {
+            match authorization {
+                Ok(()) if !uncertain && grant.remaining > 0 => self.grant = Some(grant),
+                Ok(()) | Err(AuthorizationError::Denied(_) | AuthorizationError::TimedOut(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(result)
     }
 
     async fn exchange(
@@ -233,46 +251,60 @@ impl<'a, S: Journal> Turn<'a, S> {
         mut messages: Vec<Message>,
         cancel: &RunCancellation<'_>,
     ) -> Result<RunOutcome, ConversationError> {
-        let Some(reply) = cancel.until_cancelled(self.reply(&messages)).await else {
-            return Ok(RunOutcome::Cancelled);
-        };
-        let Reply { parts, external_id } = reply?;
-        let amendment = self
-            .take_amendment
-            .take()
-            .and_then(|read_pending| read_pending());
-        let request = parts.iter().find_map(|part| match part {
-            AssistantPart::ToolRequest(request) => Some(request),
-            AssistantPart::Text(_) => None,
-        });
-        let executor = self.tool.take();
-        if let Some(text) = amendment {
-            // Supersede the draft or proposed tool call before executing it.
-            self.append_prompt(&mut messages, text, None).await?;
-        } else if let (Some((_, executor)), Some(request)) = (executor, request) {
-            let Some(result) = self
-                .execute_tool(&parts, request, external_id, executor, cancel)
-                .await?
-            else {
+        loop {
+            let Some(reply) = cancel.until_cancelled(self.reply(&messages)).await else {
                 return Ok(RunOutcome::Cancelled);
             };
+            let Reply { parts, external_id } = reply?;
+            if let Some(text) = self.take_amendment.take().and_then(|take| take()) {
+                self.append_prompt(&mut messages, text, None).await?;
+                continue;
+            }
+            let Some(request) = parts.iter().find_map(|part| match part {
+                AssistantPart::ToolRequest(request) => Some(request),
+                AssistantPart::Text(_) => None,
+            }) else {
+                if !cancel.begin_finalization() {
+                    return Ok(RunOutcome::Cancelled);
+                }
+                return self.record_reply(parts).await;
+            };
+            let grant = self
+                .grant
+                .take()
+                .ok_or(ProviderError::UnexpectedToolRequest)?;
+            if !self.budget.charge_request(&parts, request)? {
+                let record = self
+                    .conversation
+                    .next_record(HistoryEntry::Conversation {
+                        session_id: self.conversation.id,
+                        run_id: self.run_id,
+                        message: Message::Assistant(parts),
+                    })
+                    .map_err(ConversationError::RecordRejected)?;
+                self.conversation
+                    .storage
+                    .validate(&record)
+                    .map_err(ConversationError::RecordRejected)?;
+                messages.push(ToolBudget::stop_notice());
+                continue;
+            }
+            let result = self
+                .execute_tool(&parts, request, external_id, grant, cancel)
+                .await?;
             messages.extend([Message::Assistant(parts), result]);
-        } else {
-            return self.record_reply(parts).await;
+            if self.grant.is_some() && self.budget.exhausted() {
+                self.grant = None;
+                messages.push(ToolBudget::stop_notice());
+            }
         }
-        let Some(reply) = cancel.until_cancelled(self.reply(&messages)).await else {
-            return Ok(RunOutcome::Cancelled);
-        };
-        self.record_reply(reply?.parts).await
     }
 
     async fn record_reply(
         &mut self,
         parts: Vec<AssistantPart>,
     ) -> Result<RunOutcome, ConversationError> {
-        if !parts
-            .iter()
-            .any(|part| matches!(part, AssistantPart::Text(text) if !text.is_empty()))
+        if !matches!(parts.as_slice(), [AssistantPart::Text(text)] if !text.is_empty() && !text.contains('\0'))
         {
             return Err(ProviderError::InvalidReply.into());
         }
@@ -281,17 +313,18 @@ impl<'a, S: Journal> Turn<'a, S> {
         Ok(RunOutcome::Completed)
     }
 
-    async fn reply(&mut self, messages: &[Message]) -> Result<Reply, ProviderError> {
-        let (mut available_id, tools) = match &self.tool {
-            Some((id, executor)) => (Some(*id), executor.tools()),
-            None => (None, &[][..]),
-        };
+    async fn reply(&mut self, messages: &[Message]) -> Result<Reply, ConversationError> {
+        let tools = self
+            .grant
+            .as_ref()
+            .map_or(&[][..], |grant| grant.executor.tools());
         let reply = self
             .provider
             .complete_with_tools(messages, tools, &self.ids)
             .await?;
         let mut parts = Vec::with_capacity(reply.len());
         let mut external_id = None;
+        let mut can_call = self.grant.is_some();
         for part in reply {
             parts.push(match part {
                 ProviderReplyPart::Text(text) => AssistantPart::Text(text),
@@ -301,9 +334,13 @@ impl<'a, S: Journal> Turn<'a, S> {
                     external_id: wire_id,
                 } => {
                     external_id = wire_id;
-                    let id = available_id
-                        .take()
-                        .ok_or(ProviderError::UnexpectedToolRequest)?;
+                    if !can_call
+                        || (!tools.is_empty() && !tools.iter().any(|tool| tool.name() == name))
+                    {
+                        return Err(ProviderError::UnexpectedToolRequest.into());
+                    }
+                    can_call = false;
+                    let id = self.conversation.history.next_call_id()?;
                     AssistantPart::ToolRequest(ToolRequest::new(id, name, arguments))
                 }
             });

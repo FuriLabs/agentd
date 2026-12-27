@@ -99,6 +99,8 @@ pub enum ToolOutcome {
     Succeeded(String),
     /// The call failed and returned this explanation.
     Failed(String),
+    /// The file was published but its durability could not be confirmed.
+    Uncertain(String),
 }
 
 /// A reported tool outcome paired with the originating request's ID.

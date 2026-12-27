@@ -23,6 +23,7 @@ pub mod context {
     pub const MAX_REPLAY_PAIRS: usize = 512;
     // Existing v1 transcripts must remain readable if the live limit is lowered.
     pub const MAX_REPLAY_TOOL_CALLS: usize = 10;
+    pub const MAX_TOOL_BYTES: usize = 512 * 1024;
     pub const MAX_REPLAY_BYTES: usize = MAX_BYTES * 2;
 
     pub const MAX_BYTES: usize = 32 * 1024;
@@ -34,6 +35,8 @@ pub mod context {
 }
 
 pub mod runs {
+    pub const MAX_TOOL_CALLS: u32 = 10;
+    const _: () = assert!(MAX_TOOL_CALLS as usize <= super::context::MAX_REPLAY_TOOL_CALLS);
     use std::num::NonZeroUsize;
     pub const DEFAULT_MAX_ACTIVE_RUNS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 }
