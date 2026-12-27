@@ -198,6 +198,7 @@ def attach_chat(bus, path, state):
         "props": props,
         "signals": [],
         "share_history": False,
+        "steps": 5,
         "next_context": [],
         "run_id": None,
         "last_run_id": None,
@@ -518,6 +519,7 @@ def cmd_status(state, args):
         f"  RunId:         {props['RunId'] or '(none)'}",
         f"  Context:       {int(usage['context_bytes'])} / {int(usage['context_limit'])} bytes",
         f"  ShareHistory:  {chat['share_history']} | QueuedContext: {len(chat['next_context'])}",
+        f"  Workspace steps: {chat['steps']}",
     ]
     emit_line(state, "\n".join(lines))
 
@@ -570,6 +572,14 @@ def cmd_import(state, args):
 
 # Commands: workspace tools and active runs (io.furios.Agentd.Chat)
 
+def cmd_steps(state, args):
+    chat = require_chat(state)
+    if not args.isascii() or not args.isdecimal() or not 1 <= int(args) <= 10:
+        raise ValueError("Usage: /steps N (1–10)")
+    chat["steps"] = int(args)
+    emit_line(state, f"Workspace steps: {chat['steps']}")
+
+
 def start_workspace_ask(state, args, writable):
     chat = require_chat(state)
     directory, prompt = split_first_arg(args)
@@ -579,7 +589,8 @@ def start_workspace_ask(state, args, writable):
     fd = open_directory_fd(directory)
     try:
         method = chat["api"].AskWithWriteWorkspace if writable else chat["api"].AskWithReadOnlyWorkspace
-        run_id = str(method(prompt, dbus.Boolean(chat["share_history"]), dbus.types.UnixFd(fd)))
+        run_id = str(method(prompt, dbus.Boolean(chat["share_history"]),
+                            dbus.types.UnixFd(fd), dbus.UInt32(chat["steps"])))
     finally:
         os.close(fd)
     chat["run_id"] = run_id
@@ -686,7 +697,8 @@ COMMAND_TABLE = [
     ("Chats & History", "/import", "/import FILE", "Import JSONL into empty chat via sealed memfd", False, cmd_import),
 
     ("Workspace & Runs", "/read", "/read DIR PROMPT", "Grant read-only workspace FD for one turn", False, cmd_read),
-    ("Workspace & Runs", "/write", "/write DIR PROMPT", "Grant read-write workspace FD (approves writes)", False, cmd_write),
+    ("Workspace & Runs", "/steps", "/steps N", "Tool calls per workspace turn (1–10, default 5)", False, cmd_steps),
+    ("Workspace & Runs", "/write", "/write DIR PROMPT", "Allow reads and listings; approve each write or edit", False, cmd_write),
     ("Workspace & Runs", "/approve", "/approve ID", "Approve pending write/edit within 120s", True, cmd_approve),
     ("Workspace & Runs", "/deny", "/deny ID", "Deny pending write/edit", True, cmd_deny),
     ("Workspace & Runs", "/amend", "/amend TEXT", "Queue a prompt amendment for active run", True, cmd_amend),

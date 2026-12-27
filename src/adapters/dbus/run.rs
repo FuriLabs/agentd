@@ -14,10 +14,7 @@ use crate::core::{
 };
 use crate::engine::{
     conversation::{Conversation, ConversationError, ToolGrant, TurnInput},
-    ports::{
-        provider::{CallIds, Provider, ProviderError, ProviderReplyPart, TextSink},
-        tools::ToolExecutor,
-    },
+    ports::provider::{CallIds, Provider, ProviderError, ProviderReplyPart, TextSink},
     runs::RunId,
 };
 use crate::utils::random_u128;
@@ -31,7 +28,7 @@ pub(super) enum Operation {
         prompt: String,
         share_history: bool,
         fields: Vec<ContextField>,
-        workspace: Option<Workspace>,
+        workspace: Option<(Workspace, u32)>,
     },
     Compact,
 }
@@ -294,18 +291,21 @@ impl Chat {
             return None;
         };
         let state = Arc::clone(&self.state);
-        let tools = workspace.map(|workspace| {
-            Box::new(ObservedWorkspace {
-                workspace,
-                events: events.clone(),
-            }) as Box<dyn ToolExecutor>
+        let tools = workspace.and_then(|(workspace, limit)| {
+            ToolGrant::new(
+                Box::new(ObservedWorkspace {
+                    workspace,
+                    events: events.clone(),
+                }),
+                limit,
+            )
         });
         Some(TurnInput {
             prompt,
             share_history,
             model: model.to_owned(),
             context: fields,
-            tools: tools.and_then(|executor| ToolGrant::new(executor, 1)),
+            tools,
             take_amendment: Some(Box::new(move || state.lock().ok()?.phase.take_amendment())),
         })
     }

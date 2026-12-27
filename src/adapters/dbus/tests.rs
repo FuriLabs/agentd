@@ -362,7 +362,7 @@ fn invalid_workspace_reports_the_grant_that_failed() {
             .await
             .call::<_, _, String>(
                 "AskWithReadOnlyWorkspace",
-                &("Read notes", false, Fd::from(&file)),
+                &("Read notes", false, Fd::from(&file), 1u32),
             )
             .await
             .unwrap_err();
@@ -471,7 +471,10 @@ async fn request_change(
     let dir = File::open(&workspace.0).unwrap();
     let mut requests = chat.receive_signal("ToolRequested").await.unwrap();
     let run: String = chat
-        .call("AskWithWriteWorkspace", &(prompt, false, Fd::from(&dir)))
+        .call(
+            "AskWithWriteWorkspace",
+            &(prompt, false, Fd::from(&dir), 1u32),
+        )
         .await
         .unwrap();
     let event = requests.next().await.unwrap();
@@ -617,6 +620,155 @@ fn cancelling_a_pending_write_revokes_approval() {
 }
 
 #[test]
+fn a_workspace_run_can_inspect_edit_and_verify_a_file() {
+    with_agent(async |client| {
+        client.open(None).await;
+        let workspace = TestWorkspace::new();
+        let path = workspace.0.join("note.txt");
+        std::fs::write(&path, "coffee\n").unwrap();
+        let dir = File::open(&workspace.0).unwrap();
+        let read = tool_proposal("read", json!({"path":"note.txt"}));
+        let (port, server) = chat_server::serve_tool_turn(
+            "/chat",
+            [
+                tool_proposal("list", json!({"path":"."})),
+                read.clone(),
+                tool_proposal(
+                    "edit",
+                    json!({"path":"note.txt","old":"coffee","new":"tea"}),
+                ),
+                read,
+                json!({"choices":[{"message":{"role":"assistant","content":"Verified."}}]}),
+            ],
+        );
+        let chat = client.chat_with_provider(port).await;
+        let mut done = chat.receive_signal("RunCompleted").await.unwrap();
+        let mut requests = chat.receive_signal("ToolRequested").await.unwrap();
+        let mut completed = chat.receive_signal("ToolCompleted").await.unwrap();
+        let run: String = chat
+            .call(
+                "AskWithWriteWorkspace",
+                &("Inspect and update", false, Fd::from(&dir), 4u32),
+            )
+            .await
+            .unwrap();
+        for name in ["list", "read", "edit", "read"] {
+            let event = requests.next().await.unwrap();
+            let (id, call, tool, _) = event
+                .body()
+                .deserialize::<(
+                    String,
+                    u64,
+                    String,
+                    std::collections::HashMap<String, zbus::OwnedVariant>,
+                )>()
+                .unwrap();
+            assert_eq!(id, run);
+            assert_eq!(tool, name);
+            if name == "edit" {
+                assert!(
+                    chat.call::<_, _, bool>("RespondToTool", &(&run, call, true))
+                        .await
+                        .unwrap()
+                );
+            }
+            let event = completed.next().await.unwrap();
+            assert_eq!(
+                event
+                    .body()
+                    .deserialize::<(String, u64, String, bool)>()
+                    .unwrap(),
+                (id, call, tool, true)
+            );
+        }
+        assert_eq!(Client::answer(&chat, &run, &mut done).await, "Verified.");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "tea\n");
+        let bodies = server.join().unwrap();
+        assert!(bodies[4].get("tools").is_none());
+        assert_eq!(bodies[4]["messages"][4]["content"], "1: coffee\n");
+        assert_eq!(bodies[4]["messages"][8]["content"], "1: tea\n");
+    });
+}
+
+#[test]
+fn denying_the_second_change_keeps_the_first_and_stops_tools() {
+    with_agent(async |client| {
+        client.open(None).await;
+        let workspace = TestWorkspace::new();
+        let dir = File::open(&workspace.0).unwrap();
+        let (port, server) = chat_server::serve_tool_turn(
+            "/chat",
+            [
+                write_proposal(),
+                tool_proposal("edit", json!({"path":"note.txt","old":"café","new":"tea"})),
+                json!({"choices":[{"message":{"role":"assistant","content":"Created only."}}]}),
+            ],
+        );
+        let chat = client.chat_with_provider(port).await;
+        for method in ["AskWithReadOnlyWorkspace", "AskWithWriteWorkspace"] {
+            for limit in [0, 11, u32::MAX] {
+                let error = chat
+                    .call::<_, _, String>(method, &("invalid", false, Fd::from(&dir), limit))
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("InvalidArgs"), "{error}");
+            }
+        }
+        let mut done = chat.receive_signal("RunCompleted").await.unwrap();
+        let mut requests = chat.receive_signal("ToolRequested").await.unwrap();
+        let run: String = chat
+            .call(
+                "AskWithWriteWorkspace",
+                &("Create then edit", false, Fd::from(&dir), 10u32),
+            )
+            .await
+            .unwrap();
+        let mut previous = None;
+        for name in ["write", "edit"] {
+            let event = requests.next().await.unwrap();
+            let (id, call, tool, _) = event
+                .body()
+                .deserialize::<(
+                    String,
+                    u64,
+                    String,
+                    std::collections::HashMap<String, zbus::OwnedVariant>,
+                )>()
+                .unwrap();
+            assert_eq!(id, run);
+            assert_eq!(tool, name);
+            if let Some(stale) = previous {
+                assert_ne!(call, stale);
+                assert!(
+                    !chat
+                        .call::<_, _, bool>("RespondToTool", &(&run, stale, true))
+                        .await
+                        .unwrap()
+                );
+            }
+            assert!(
+                chat.call::<_, _, bool>("RespondToTool", &(&run, call, previous.is_none()))
+                    .await
+                    .unwrap()
+            );
+            previous = Some(call);
+        }
+        assert_eq!(
+            Client::answer(&chat, &run, &mut done).await,
+            "Created only."
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.0.join("note.txt")).unwrap(),
+            "café\n"
+        );
+        let bodies = server.join().unwrap();
+        assert!(bodies[1]["tools"].is_array());
+        assert!(bodies[2].get("tools").is_none());
+        assert_eq!(bodies[2]["messages"][4]["content"], "Error: edit denied");
+    });
+}
+
+#[test]
 fn read_only_grant_lasts_one_turn_and_replays_the_answer() {
     use crate::tests::chat_server::serve_tool_turn;
     with_agent(async |client| {
@@ -637,7 +789,7 @@ fn read_only_grant_lasts_one_turn_and_replays_the_answer() {
         let run: String = chat
             .call(
                 "AskWithReadOnlyWorkspace",
-                &("Read notes.txt", false, Fd::from(&dir)),
+                &("Read notes.txt", false, Fd::from(&dir), 1u32),
             )
             .await
             .unwrap();

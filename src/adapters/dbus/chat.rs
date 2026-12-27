@@ -61,12 +61,17 @@ impl Chat {
         &self,
         prompt: String,
         share_history: bool,
-        directory: OwnedFd,
-        access: WorkspaceAccess,
+        grant: (OwnedFd, WorkspaceAccess, u32),
         header: &Header<'_>,
         emitter: SignalEmitter<'_>,
     ) -> fdo::Result<String> {
         drop(self.owner_state(header)?);
+        let (directory, access, limit) = grant;
+        if !(1..=crate::configs::runs::MAX_TOOL_CALLS).contains(&limit) {
+            return Err(fdo::Error::InvalidArgs(
+                "max_tool_calls must be 1 to 10".into(),
+            ));
+        }
         let workspace =
             Workspace::new(directory.into(), access).map_err(AgentError::InvalidWorkspace)?;
         self.submit_run(
@@ -76,7 +81,7 @@ impl Chat {
                 prompt,
                 share_history,
                 fields: Vec::new(),
-                workspace: Some(workspace),
+                workspace: Some((workspace, limit)),
             },
         )
     }
@@ -248,14 +253,14 @@ impl Chat {
         prompt: String,
         share_history: bool,
         directory: OwnedFd,
+        max_tool_calls: u32,
         #[zbus(header)] header: Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<String> {
         self.ask_in_workspace(
             prompt,
             share_history,
-            directory,
-            WorkspaceAccess::ReadOnly,
+            (directory, WorkspaceAccess::ReadOnly, max_tool_calls),
             &header,
             emitter,
         )
@@ -267,14 +272,14 @@ impl Chat {
         prompt: String,
         share_history: bool,
         directory: OwnedFd,
+        max_tool_calls: u32,
         #[zbus(header)] header: Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<String> {
         self.ask_in_workspace(
             prompt,
             share_history,
-            directory,
-            WorkspaceAccess::ReadWrite,
+            (directory, WorkspaceAccess::ReadWrite, max_tool_calls),
             &header,
             emitter,
         )
