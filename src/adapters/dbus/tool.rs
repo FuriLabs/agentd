@@ -64,6 +64,16 @@ pub(super) struct Announcement {
 }
 
 impl Chat {
+    #[expect(dead_code, reason = "pending owner-directed question protocol")]
+    async fn question(&self, _run: RunId, _call: ToolCallId, _prompt: &str) -> ToolOutcome {
+        todo!("Ask the user a question")
+    }
+
+    #[expect(dead_code, reason = "pending client-provided skill grants")]
+    async fn skill(&self, _run: RunId, _call: ToolCallId, _id: &str) -> ToolOutcome {
+        todo!("Load skill instructions")
+    }
+
     pub(super) async fn announce_tool(
         &self,
         emitter: &zbus::object_server::SignalEmitter<'_>,
@@ -186,7 +196,16 @@ impl ToolExecutor for ObservedWorkspace {
         {
             Some(Tool::Read | Tool::List) => self.notify_request(request, None).await.map(|_| ()),
             Some(tool @ (Tool::Write | Tool::Edit)) => self.request_approval(*tool, request).await,
-            Some(Tool::Which | Tool::Shell) | None => Err(AuthorizationError::Unavailable),
+            Some(
+                Tool::Glob
+                | Tool::Grep
+                | Tool::Patch
+                | Tool::Question
+                | Tool::Skill
+                | Tool::Which
+                | Tool::Shell,
+            )
+            | None => Err(AuthorizationError::Unavailable),
         }
     }
 

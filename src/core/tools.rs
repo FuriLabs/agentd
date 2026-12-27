@@ -32,6 +32,11 @@ pub enum Tool {
     List,
     Write,
     Edit,
+    Glob,
+    Grep,
+    Patch,
+    Question,
+    Skill,
     Which,
     Shell,
 }
@@ -104,6 +109,11 @@ impl Tool {
             Self::Edit => {
                 "Replace one unique, exact occurrence of old with new in an existing UTF-8 file at a relative path, with owner approval. Use an empty new string to delete the match."
             }
+            Self::Glob => "Find files by name.",
+            Self::Grep => "Find text in files.",
+            Self::Patch => "Apply approved changes to one file.",
+            Self::Question => "Ask the user a question.",
+            Self::Skill => "Load skill instructions.",
             Self::Which => "Find sandbox executables.",
             Self::Shell => "Run a sandbox command.",
         }
@@ -115,6 +125,11 @@ impl Tool {
             Self::List => "list",
             Self::Write => "write",
             Self::Edit => "edit",
+            Self::Glob => "glob",
+            Self::Grep => "grep",
+            Self::Patch => "patch",
+            Self::Question => "question",
+            Self::Skill => "skill",
             Self::Which => "which",
             Self::Shell => "shell",
         }

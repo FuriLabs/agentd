@@ -28,7 +28,13 @@ impl ProviderProtocol {
                 json!({"path":string,"old":{"type":"string","minLength":1},"new":string}),
                 json!(["path", "old", "new"]),
             ),
-            Tool::Which | Tool::Shell => return Err(ProviderError::UnsupportedInput),
+            Tool::Glob
+            | Tool::Grep
+            | Tool::Patch
+            | Tool::Question
+            | Tool::Skill
+            | Tool::Which
+            | Tool::Shell => return Err(ProviderError::UnsupportedInput),
         };
         Ok(json!({"type":"function","function":{
             "name":tool.name(),"description":tool.description(),

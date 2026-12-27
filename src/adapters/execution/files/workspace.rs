@@ -17,6 +17,21 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    #[expect(dead_code, reason = "pending bounded workspace traversal")]
+    fn glob(&self, _pattern: &str) -> Result<String, WorkspaceError> {
+        todo!("Find files by name")
+    }
+
+    #[expect(dead_code, reason = "pending bounded workspace text search")]
+    fn grep(&self, _pattern: &str) -> Result<String, WorkspaceError> {
+        todo!("Find text in files")
+    }
+
+    #[expect(dead_code, reason = "pending patch preview and approval")]
+    fn patch(&self, _path: &Path, _diff: &str) -> Result<String, WorkspaceError> {
+        todo!("Apply approved changes to one file")
+    }
+
     /// Reject non-directory grants before accepting requests.
     pub fn new(directory: OwnedFd, access: WorkspaceAccess) -> io::Result<Self> {
         let directory = File::from(directory);

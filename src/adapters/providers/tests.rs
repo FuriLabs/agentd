@@ -92,6 +92,30 @@ fn ollama_encodes_each_tool_result_next_to_its_request() {
 }
 
 #[test]
+fn planned_tools_cannot_be_advertised_even_by_a_misconfigured_grant() {
+    for tool in [
+        Tool::Glob,
+        Tool::Grep,
+        Tool::Patch,
+        Tool::Question,
+        Tool::Skill,
+        Tool::Which,
+        Tool::Shell,
+    ] {
+        for protocol in [ProviderProtocol::Ollama, ProviderProtocol::OpenAiCompatible] {
+            assert!(
+                matches!(
+                    protocol.chat_request("model", &[], &[tool], &Default::default()),
+                    Err(ProviderError::UnsupportedInput)
+                ),
+                "{}",
+                tool.name()
+            );
+        }
+    }
+}
+
+#[test]
 fn invalid_or_ungranted_calls_fail_before_execution() {
     let read = json!({"function":{"name":"read","arguments":{"path":"notes"}}});
     for (calls, error) in [
