@@ -1,6 +1,63 @@
 use super::WorkspaceError;
+use super::traversal::SearchStopReason;
+use crate::configs::files::MAX_RESULT_BYTES;
 use crate::configs::{files::MAX_PATH_BYTES, search::*};
 use crate::core::tools::{SearchArguments, Tool};
+use serde_json::json;
+
+pub(super) trait SearchItem: serde::Serialize + Ord {
+    const KEY: &'static str;
+}
+
+impl SearchItem for String {
+    const KEY: &'static str = "paths";
+}
+
+pub(super) struct SearchResults<T> {
+    items: Vec<T>,
+    limit: usize,
+    serialized_bytes: usize,
+}
+
+impl<T: SearchItem> SearchResults<T> {
+    pub fn new(limit: usize) -> Self {
+        // Reserve the longest possible status before taking the first item.
+        let serialized_bytes =
+            json!({(T::KEY):[],"complete":false,"reason":SearchStopReason::ResultBytes})
+                .to_string()
+                .len();
+        Self {
+            items: Vec::new(),
+            limit,
+            serialized_bytes,
+        }
+    }
+
+    pub fn push(&mut self, item: T) -> Result<(), SearchStopReason> {
+        let size = serde_json::to_vec(&item)
+            .map_err(|_| SearchStopReason::Skipped)?
+            .len();
+        let comma = usize::from(!self.items.is_empty());
+        if size + comma > MAX_RESULT_BYTES - self.serialized_bytes {
+            return Err(SearchStopReason::ResultBytes);
+        }
+        self.serialized_bytes += size + comma;
+        self.items.push(item);
+        if self.items.len() == self.limit {
+            return Err(SearchStopReason::Limit);
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self, reason: Option<SearchStopReason>) -> String {
+        self.items.sort_unstable();
+        let mut output = json!({(T::KEY):self.items,"complete":reason.is_none()});
+        if let Some(reason) = reason {
+            output["reason"] = json!(reason);
+        }
+        output.to_string()
+    }
+}
 
 fn has_visible_components(path: &str) -> bool {
     path.split('/')
@@ -44,7 +101,29 @@ pub(super) fn validate_search(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    #[test]
+    fn exact_byte_fit_keeps_the_last_path_and_the_overflow_status() {
+        let mut results = SearchResults::<String>::new(30);
+        let path = "\"".repeat(2000);
+        results.push(path).unwrap();
+        let remaining = MAX_RESULT_BYTES - results.serialized_bytes;
+        results.push("a".repeat(remaining - 3)).unwrap();
+        let reason = results.push("b".into()).unwrap_err();
+        assert_eq!(reason, SearchStopReason::ResultBytes);
+        assert_eq!(results.finish(Some(reason)).len(), MAX_RESULT_BYTES);
+    }
+
+    #[test]
+    fn escaped_first_hit_must_fit_with_the_partial_status() {
+        let mut results = SearchResults::<String>::new(30);
+        let reason = results.push("\u{1}".repeat(MAX_PATH_BYTES)).unwrap_err();
+        let output = results.finish(Some(reason));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+            json!({"complete":false,"reason":"result_bytes","paths":[]})
+        );
+    }
 
     #[test]
     fn only_visible_normalized_directories_are_searched() {

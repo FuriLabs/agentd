@@ -17,11 +17,6 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    #[expect(dead_code, reason = "pending bounded workspace traversal")]
-    fn glob(&self, _pattern: &str) -> Result<String, WorkspaceError> {
-        todo!("Find files by name")
-    }
-
     #[expect(dead_code, reason = "pending bounded workspace text search")]
     fn grep(&self, _pattern: &str) -> Result<String, WorkspaceError> {
         todo!("Find text in files")
@@ -44,7 +39,7 @@ impl Workspace {
     fn dispatch(
         &self,
         request: &ToolRequest,
-        _cancelled: &dyn Fn() -> bool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<String, WorkspaceError> {
         let tool = self
             .tools()
@@ -60,7 +55,16 @@ impl Workspace {
                 offset,
                 limit,
             } => self.read(path, offset, limit),
-            FileOperation::Glob(args) | FileOperation::Grep(args) => {
+            FileOperation::Glob(args) => {
+                let limit = super::search::validate_search(&args, tool)?;
+                self.glob(
+                    args.path,
+                    args.pattern,
+                    limit,
+                    &mut super::traversal::SearchBudget::new(cancelled),
+                )
+            }
+            FileOperation::Grep(args) => {
                 super::search::validate_search(&args, tool)?;
                 Err(WorkspaceError::Unavailable)
             }

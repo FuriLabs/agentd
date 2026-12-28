@@ -1,5 +1,6 @@
 //! Walk one pinned directory at a time. Display paths never authorize an open.
 use super::{Workspace, WorkspaceError};
+#[cfg(test)]
 use crate::adapters::execution::WorkspaceAccess;
 use crate::configs::{files::MAX_PATH_BYTES, search::*};
 use rustix::fs::{Dir, Mode, OFlags, ResolveFlags, openat2};
@@ -9,8 +10,11 @@ use std::fs::File;
 use std::path::Path;
 use std::time::Instant;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum SearchStopReason {
+    ResultBytes,
+    Limit,
     Entries,
     Depth,
     Timeout,
@@ -62,9 +66,11 @@ impl<'a> SearchBudget<'a> {
 pub(super) struct SearchEntry<'a> {
     pub path: &'a str,
     pub relative_path: &'a str,
+    #[cfg(test)]
     pinned: File,
 }
 
+#[cfg(test)]
 impl SearchEntry<'_> {
     pub fn reader(&self) -> Result<File, WorkspaceError> {
         Workspace::reopen_regular(&self.pinned, WorkspaceAccess::ReadOnly)
@@ -191,6 +197,7 @@ impl<'a> DirectoryWalker<'a> {
                 SearchEntry {
                     path: &self.path,
                     relative_path: &self.path[self.relative_path_offset..],
+                    #[cfg(test)]
                     pinned,
                 },
                 budget,

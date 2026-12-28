@@ -22,6 +22,98 @@ fn call(workspace: &mut Workspace, name: &str, args: Value) -> ToolOutcome {
 }
 
 #[test]
+fn glob_matches_relative_to_the_start_and_returns_readable_workspace_paths() {
+    let root = TestWorkspace::new();
+    fs::create_dir_all(root.0.join("src/sub.rs")).unwrap();
+    for name in [
+        "src/é.rs",
+        "src/sub.rs/a.rs",
+        "src/.hidden.rs",
+        "src/file.txt",
+    ] {
+        fs::write(root.0.join(name), "").unwrap();
+    }
+    let workspace = grant(&root, WorkspaceAccess::ReadOnly);
+    for (pattern, paths) in [
+        ("*.rs", json!(["src/é.rs"])),
+        ("**/*.rs", json!(["src/sub.rs/a.rs", "src/é.rs"])),
+        ("missing", json!([])),
+    ] {
+        let output = workspace
+            .glob(
+                "src",
+                pattern,
+                30,
+                &mut super::traversal::SearchBudget::new(&|| false),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap(),
+            json!({"paths":paths,"complete":true})
+        );
+    }
+    assert!(
+        workspace
+            .glob(
+                "src",
+                "[unclosed",
+                30,
+                &mut super::traversal::SearchBudget::new(&|| false)
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn glob_can_find_a_file_beyond_the_list_limit() {
+    let root = TestWorkspace::new();
+    for i in 0..110 {
+        fs::write(root.0.join(format!("item-{i:03}")), "").unwrap();
+    }
+    let workspace = grant(&root, WorkspaceAccess::ReadOnly);
+    let output = workspace
+        .glob(
+            ".",
+            "item-109",
+            30,
+            &mut super::traversal::SearchBudget::new(&|| false),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).unwrap(),
+        json!({"paths":["item-109"],"complete":true})
+    );
+}
+
+#[test]
+fn glob_stops_without_exposing_an_unsorted_directory_prefix() {
+    let root = TestWorkspace::new();
+    for name in ["z", "b", "a", "c"] {
+        fs::write(root.0.join(name), "").unwrap();
+    }
+    let workspace = grant(&root, WorkspaceAccess::ReadOnly);
+    let mut budget = super::traversal::SearchBudget::new(&|| false);
+    budget.remaining_entries = 3;
+    let output = workspace.glob(".", "*", 1, &mut budget).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).unwrap(),
+        json!({"paths":[],"complete":false,"reason":"entries"})
+    );
+    let output = workspace
+        .glob(
+            ".",
+            "*",
+            1,
+            &mut super::traversal::SearchBudget::new(&|| false),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).unwrap(),
+        json!({"paths":["a"],"complete":false,"reason":"limit"})
+    );
+}
+
+#[test]
 fn read_rejects_binary_content_on_the_requested_page() {
     let root = TestWorkspace::new();
     let mut workspace = grant(&root, WorkspaceAccess::ReadOnly);

@@ -2,10 +2,10 @@
 
 mod edit;
 mod errors;
+mod glob;
 mod list;
 mod read;
 mod search;
-#[cfg(test)]
 mod traversal;
 mod workspace;
 mod write;
