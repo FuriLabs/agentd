@@ -170,7 +170,7 @@ struct CountItems {
 }
 
 impl ToolExecutor for CountItems {
-    fn execute(&mut self, request: &ToolRequest) -> ToolOutcome {
+    fn execute(&mut self, request: &ToolRequest, _: &dyn Fn() -> bool) -> ToolOutcome {
         self.requests.lock().unwrap().push(request.clone());
         assert_eq!(request.name(), "count_items");
         let items = request.arguments()["items"].as_array().unwrap();

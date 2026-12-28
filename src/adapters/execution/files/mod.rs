@@ -5,6 +5,8 @@ mod errors;
 mod list;
 mod read;
 mod search;
+#[cfg(test)]
+mod traversal;
 mod workspace;
 mod write;
 

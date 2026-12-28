@@ -15,7 +15,10 @@ fn call(workspace: &mut Workspace, name: &str, args: Value) -> ToolOutcome {
     let Value::Object(args) = args else {
         panic!("expected object")
     };
-    workspace.execute(&ToolRequest::new(ToolCallId::new(1), name.into(), args))
+    workspace.execute(
+        &ToolRequest::new(ToolCallId::new(1), name.into(), args),
+        &|| false,
+    )
 }
 
 #[test]

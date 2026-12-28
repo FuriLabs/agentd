@@ -36,7 +36,7 @@ impl ToolGrant {
             let outcome = if token.is_cancelled() {
                 ToolOutcome::Failed("cancelled".into())
             } else {
-                self.executor.execute(&request)
+                self.executor.execute(&request, &|| token.is_cancelled())
             };
             (self, outcome)
         })

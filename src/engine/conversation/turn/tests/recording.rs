@@ -73,7 +73,7 @@ fn counting_turn() -> (TurnInput, Calls) {
 }
 
 impl ToolExecutor for CountingTool {
-    fn execute(&mut self, _: &ToolRequest) -> ToolOutcome {
+    fn execute(&mut self, _: &ToolRequest, _: &dyn Fn() -> bool) -> ToolOutcome {
         self.0.record();
         ToolOutcome::Succeeded("2".into())
     }
@@ -455,7 +455,7 @@ async fn cancellation_after_authorization_reports_one_failed_completion_without_
             assert!(!success);
             self.1.record();
         }
-        fn execute(&mut self, _: &ToolRequest) -> ToolOutcome {
+        fn execute(&mut self, _: &ToolRequest, _: &dyn Fn() -> bool) -> ToolOutcome {
             panic!("cancelled action ran")
         }
     }

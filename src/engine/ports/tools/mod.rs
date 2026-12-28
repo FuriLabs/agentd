@@ -22,5 +22,5 @@ pub trait ToolExecutor: Send {
     async fn completed(&mut self, _id: ToolCallId, _success: bool) {}
 
     /// Returns the outcome of a single tool request.
-    fn execute(&mut self, request: &ToolRequest) -> ToolOutcome;
+    fn execute(&mut self, request: &ToolRequest, cancelled: &dyn Fn() -> bool) -> ToolOutcome;
 }

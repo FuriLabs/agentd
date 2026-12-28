@@ -41,7 +41,11 @@ impl Workspace {
         Ok(Self { directory, access })
     }
 
-    fn dispatch(&self, request: &ToolRequest) -> Result<String, WorkspaceError> {
+    fn dispatch(
+        &self,
+        request: &ToolRequest,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Result<String, WorkspaceError> {
         let tool = self
             .tools()
             .iter()
@@ -88,8 +92,18 @@ impl Workspace {
     ) -> Result<File, WorkspaceError> {
         // Inspect before opening for I/O: a FIFO could block and a device could have side effects.
         let pinned = self.open(path, OFlags::PATH)?;
-        let metadata = pinned.metadata()?;
-        if !metadata.is_file() || metadata.nlink() != 1 {
+        Self::reopen_regular(&pinned, access)
+    }
+
+    pub(super) fn is_regular(metadata: &std::fs::Metadata) -> bool {
+        metadata.is_file() && metadata.nlink() == 1
+    }
+
+    pub(super) fn reopen_regular(
+        pinned: &File,
+        access: WorkspaceAccess,
+    ) -> Result<File, WorkspaceError> {
+        if !Self::is_regular(&pinned.metadata()?) {
             return Err(WorkspaceError::InvalidFile);
         }
         Ok(File::options()
@@ -107,8 +121,8 @@ impl ToolExecutor for Workspace {
         }
     }
 
-    fn execute(&mut self, request: &ToolRequest) -> ToolOutcome {
-        match self.dispatch(request) {
+    fn execute(&mut self, request: &ToolRequest, cancelled: &dyn Fn() -> bool) -> ToolOutcome {
+        match self.dispatch(request, cancelled) {
             Ok(result) => ToolOutcome::Succeeded(result),
             Err(error @ WorkspaceError::Published(_)) => ToolOutcome::Uncertain(error.to_string()),
             Err(error) => ToolOutcome::Failed(error.to_string()),

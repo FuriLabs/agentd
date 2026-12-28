@@ -68,6 +68,12 @@ pub mod credentials {
 }
 
 pub(crate) mod search {
+    #[cfg(test)]
+    pub const MAX_ENTRIES: usize = 4096;
+    #[cfg(test)]
+    pub const MAX_DEPTH: usize = 16;
+    #[cfg(test)]
+    pub const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
     pub const MAX_PATTERN_BYTES: usize = 256;
     pub const DEFAULT_LIMIT: usize = 30;
     pub const MAX_LIMIT: usize = 100;

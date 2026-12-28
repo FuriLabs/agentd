@@ -2,6 +2,12 @@ use std::io;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum WorkspaceError {
+    #[cfg(test)]
+    #[error("cannot open search directory")]
+    SearchDirectory(#[source] io::Error),
+    #[cfg(test)]
+    #[error("search cancelled")]
+    Cancelled,
     #[error("use . or a relative directory without hidden, empty or dot components")]
     SearchPath,
     #[error(

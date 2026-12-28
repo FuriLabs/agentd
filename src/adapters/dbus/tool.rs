@@ -214,7 +214,7 @@ impl ToolExecutor for ObservedWorkspace {
         let _ = self.events.send(Event::ToolCompleted(id, success)).await;
     }
 
-    fn execute(&mut self, request: &ToolRequest) -> ToolOutcome {
-        self.workspace.execute(request)
+    fn execute(&mut self, request: &ToolRequest, cancelled: &dyn Fn() -> bool) -> ToolOutcome {
+        self.workspace.execute(request, cancelled)
     }
 }
