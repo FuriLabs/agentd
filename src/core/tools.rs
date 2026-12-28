@@ -76,9 +76,15 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub(crate) const READ_ONLY: &'static [Self] = &[Self::Read, Self::List];
-    pub(crate) const READ_WRITE: &'static [Self] =
-        &[Self::Read, Self::List, Self::Write, Self::Edit];
+    pub(crate) const READ_ONLY: &'static [Self] = &[Self::Read, Self::List, Self::Glob, Self::Grep];
+    pub(crate) const READ_WRITE: &'static [Self] = &[
+        Self::Read,
+        Self::List,
+        Self::Glob,
+        Self::Grep,
+        Self::Write,
+        Self::Edit,
+    ];
 
     pub(crate) fn parse_arguments(self, args: &Map<String, Value>) -> Option<FileOperation<'_>> {
         // Keep value errors recoverable as tool results.
@@ -149,8 +155,12 @@ impl Tool {
             Self::Edit => {
                 "Replace one unique, exact occurrence of old with new in an existing UTF-8 file at a relative path, with owner approval. Use an empty new string to delete the match."
             }
-            Self::Glob => "Find files by name.",
-            Self::Grep => "Find text in files.",
+            Self::Glob => {
+                "Find visible files under path. Use ** for nested directories. Paths are workspace-relative. Check complete for partial results."
+            }
+            Self::Grep => {
+                "Find literal, case-sensitive text in visible files under path. Optional include glob is relative to path. Results use workspace paths and 1-based lines. Check complete."
+            }
             Self::Patch => "Apply approved changes to one file.",
             Self::Question => "Ask the user a question.",
             Self::Skill => "Load skill instructions.",

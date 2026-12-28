@@ -121,8 +121,11 @@ impl ObservedWorkspace {
         for (key, value) in request.arguments() {
             let argument = if let Some(text) = value.as_str() {
                 OwnedVariant::from(zbus::Str::from(text.to_owned()))
+            } else if let Some(unsigned) = value.as_u64() {
+                OwnedVariant::from(unsigned)
             } else {
-                OwnedVariant::from(value.as_u64().ok_or(AuthorizationError::InvalidArgument)?)
+                // Invalid search limits still get a paired, correctable tool result.
+                OwnedVariant::from(value.as_i64().ok_or(AuthorizationError::InvalidArgument)?)
             };
             arguments.insert(key.clone(), argument);
         }
@@ -194,18 +197,13 @@ impl ToolExecutor for ObservedWorkspace {
             .iter()
             .find(|tool| tool.name() == request.name())
         {
-            Some(Tool::Read | Tool::List) => self.notify_request(request, None).await.map(|_| ()),
+            Some(Tool::Read | Tool::List | Tool::Glob | Tool::Grep) => {
+                self.notify_request(request, None).await.map(|_| ())
+            }
             Some(tool @ (Tool::Write | Tool::Edit)) => self.request_approval(*tool, request).await,
-            Some(
-                Tool::Glob
-                | Tool::Grep
-                | Tool::Patch
-                | Tool::Question
-                | Tool::Skill
-                | Tool::Which
-                | Tool::Shell,
-            )
-            | None => Err(AuthorizationError::Unavailable),
+            Some(Tool::Patch | Tool::Question | Tool::Skill | Tool::Which | Tool::Shell) | None => {
+                Err(AuthorizationError::Unavailable)
+            }
         }
     }
 

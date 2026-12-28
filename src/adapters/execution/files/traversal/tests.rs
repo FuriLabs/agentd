@@ -14,6 +14,37 @@ fn workspace(root: &TestWorkspace) -> Workspace {
 }
 
 #[test]
+fn an_expired_search_does_not_report_an_empty_directory_as_complete() {
+    let root = TestWorkspace::new();
+    let mut budget = SearchBudget::new(&|| false);
+    budget.deadline = Instant::now();
+    assert_eq!(
+        workspace(&root)
+            .walk_files(".", &mut budget, |_, _| panic!())
+            .unwrap(),
+        Some(SearchStopReason::Timeout)
+    );
+}
+
+#[test]
+fn depth_limit_skips_only_the_deeper_subtree() {
+    let root = TestWorkspace::new();
+    let deep = root.0.join("sub/".repeat(MAX_DEPTH + 1));
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("too-deep"), "").unwrap();
+    fs::write(root.0.join("visible"), "").unwrap();
+    let mut paths = Vec::new();
+    let result = workspace(&root)
+        .walk_files(".", &mut SearchBudget::new(&|| false), |entry, _| {
+            paths.push(entry.path.to_owned());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(result, Some(SearchStopReason::Depth));
+    assert_eq!(paths, ["visible"]);
+}
+
+#[test]
 fn oversized_start_directory_returns_no_arbitrary_prefix() {
     let root = TestWorkspace::new();
     for name in ["z", "x", "b", "a"] {

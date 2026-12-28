@@ -547,7 +547,7 @@ async fn complete_write(client: &Client, workspace: &TestWorkspace, approve: boo
         .map(|tool| tool["function"]["name"].as_str().unwrap())
         .collect();
     tools.sort_unstable();
-    assert_eq!(tools, ["edit", "list", "read", "write"]);
+    assert_eq!(tools, ["edit", "glob", "grep", "list", "read", "write"]);
     assert!(requests[1].get("tools").is_none());
     requests[1]["messages"][2]["content"]
         .as_str()
@@ -584,6 +584,86 @@ fn a_write_requires_the_owner_and_current_run_id() {
         );
         assert!(chat.call::<_, _, bool>("Cancel", &()).await.unwrap());
         server.join().unwrap();
+    });
+}
+
+#[test]
+fn cancellation_or_disconnect_after_search_never_approves_an_edit() {
+    with_agent(async |client| {
+        for disconnect in [false, true] {
+            let owner = Client::connect(&client.address).await;
+            let storage = TestWorkspace::new();
+            let workspace = TestWorkspace::new();
+            let note = workspace.0.join("note.txt");
+            std::fs::write(&note, "tea").unwrap();
+            owner.open(Some(&storage)).await;
+            let (port, server) = chat_server::serve_tool_turn(
+                "/chat",
+                [
+                    tool_proposal("grep", json!({"path":".","pattern":"tea"})),
+                    tool_proposal(
+                        "edit",
+                        json!({"path":"note.txt","old":"tea","new":"coffee"}),
+                    ),
+                ],
+            );
+            let chat = owner.chat_with_provider(port).await;
+            let mut requests = chat.receive_signal("ToolRequested").await.unwrap();
+            let mut cancelled = chat.receive_signal("RunCancelled").await.unwrap();
+            let dir = File::open(&workspace.0).unwrap();
+            let _: String = chat
+                .call(
+                    "AskWithWriteWorkspace",
+                    &("Change tea", false, Fd::from(&dir), 2u32),
+                )
+                .await
+                .unwrap();
+            for name in ["grep", "edit"] {
+                let signal = requests.next().await.unwrap();
+                let (_, _, tool, _) = signal
+                    .body()
+                    .deserialize::<(
+                        String,
+                        u64,
+                        String,
+                        std::collections::HashMap<String, zbus::OwnedVariant>,
+                    )>()
+                    .unwrap();
+                assert_eq!(tool, name);
+            }
+            assert_eq!(
+                chat.get_property::<String>("AgentStatus").await.unwrap(),
+                "awaiting-approval"
+            );
+            if disconnect {
+                chat.connection().clone().close().await.unwrap();
+            } else {
+                assert!(chat.call::<_, _, bool>("Cancel", &()).await.unwrap());
+                cancelled.next().await.unwrap();
+                owner.close().await;
+            }
+            server.join().unwrap();
+            // The transcript lock is released only after the worker has finished.
+            let history = File::open(storage.0.join("history.jsonl")).unwrap();
+            loop {
+                match rustix::fs::flock(
+                    &history,
+                    rustix::fs::FlockOperation::NonBlockingLockExclusive,
+                ) {
+                    Ok(()) => break,
+                    Err(rustix::io::Errno::WOULDBLOCK) => tokio::task::yield_now().await,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+            assert_eq!(std::fs::read_to_string(&note).unwrap(), "tea");
+            drop(history);
+            client.open(Some(&storage)).await;
+            assert_eq!(
+                client.draft(true, &[]).await,
+                r#"[{"content":"Draft","role":"user"}]"#
+            );
+            client.close().await;
+        }
     });
 }
 
@@ -765,6 +845,137 @@ fn denying_the_second_change_keeps_the_first_and_stops_tools() {
         assert!(bodies[1]["tools"].is_array());
         assert!(bodies[2].get("tools").is_none());
         assert_eq!(bodies[2]["messages"][4]["content"], "Error: edit denied");
+    });
+}
+
+#[test]
+fn tool_catalog_matches_the_workspace_search_schemas() {
+    use crate::core::tools::Tool;
+    with_agent(async |client| {
+        let tools = Proxy::new(
+            client.proxy.connection(),
+            SERVICE,
+            crate::configs::dbus::TOOL_PATH,
+            "io.furios.Agentd.Tool",
+        )
+        .await
+        .unwrap();
+        let rows: Vec<(String, String)> = tools.call("ListTools", &()).await.unwrap();
+        let names: Vec<_> = rows.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["read", "list", "glob", "grep", "write", "edit"]);
+        for tool in [Tool::Glob, Tool::Grep] {
+            assert!(rows.iter().any(
+                |(name, description)| name == tool.name() && description == tool.description()
+            ));
+        }
+    });
+}
+
+#[test]
+fn search_results_stay_out_of_replay_after_reopen_and_import() {
+    with_agent(async |client| {
+        let storage = TestWorkspace::new();
+        let workspace = TestWorkspace::new();
+        std::fs::write(workspace.0.join("notes.txt"), "private-sentinel").unwrap();
+        client.open(Some(&storage)).await;
+        let dir = File::open(&workspace.0).unwrap();
+        let grep = |limit: i64| {
+            tool_proposal(
+                "grep",
+                json!({"path":".","pattern":"sentinel","limit":limit}),
+            )
+        };
+        let (port, server) = chat_server::serve_tool_turn(
+            "/chat",
+            [
+                tool_proposal("glob", json!({"path":".","pattern":"**/*.txt"})),
+                grep(-1),
+                grep(200),
+                grep(10),
+                tool_proposal("read", json!({"path":"notes.txt"})),
+                json!({"choices":[{"message":{"role":"assistant","content":"Found it."}}]}),
+            ],
+        );
+        let chat = client.chat_with_provider(port).await;
+        let mut done = chat.receive_signal("RunCompleted").await.unwrap();
+        let mut requested = chat.receive_signal("ToolRequested").await.unwrap();
+        let mut completed = chat.receive_signal("ToolCompleted").await.unwrap();
+        let run: String = chat
+            .call(
+                "AskWithReadOnlyWorkspace",
+                &("Find text", false, Fd::from(&dir), 5u32),
+            )
+            .await
+            .unwrap();
+        for (name, ok) in [
+            ("glob", true),
+            ("grep", false),
+            ("grep", false),
+            ("grep", true),
+            ("read", true),
+        ] {
+            let event = requested.next().await.unwrap();
+            assert_eq!(
+                event.header().destination().unwrap().as_str(),
+                chat.connection().unique_name().unwrap().as_str()
+            );
+            let (id, call, tool, _) = event
+                .body()
+                .deserialize::<(
+                    String,
+                    u64,
+                    String,
+                    std::collections::HashMap<String, zbus::OwnedVariant>,
+                )>()
+                .unwrap();
+            assert_eq!(id, run);
+            assert_eq!(tool, name);
+            let event = completed.next().await.unwrap();
+            assert_eq!(
+                event
+                    .body()
+                    .deserialize::<(String, u64, String, bool)>()
+                    .unwrap(),
+                (id, call, tool, ok)
+            );
+        }
+        assert_eq!(Client::answer(&chat, &run, &mut done).await, "Found it.");
+        let requests = server.join().unwrap();
+        let messages = &requests[5]["messages"];
+        assert!(requests[5].get("tools").is_none());
+        assert!(
+            messages[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("notes.txt")
+        );
+        assert_eq!(messages[4]["content"], "Error: use a limit from 1 to 100");
+        assert_eq!(messages[6]["content"], messages[4]["content"]);
+        assert!(
+            messages[8]["content"]
+                .as_str()
+                .unwrap()
+                .contains("private-sentinel")
+        );
+        assert_eq!(messages[10]["content"], "1: private-sentinel\n");
+        assert!(
+            String::from_utf8(client.export().await.unwrap())
+                .unwrap()
+                .contains("private-sentinel")
+        );
+        let snapshot = client.export_file().await.unwrap();
+        client.close().await;
+        for saved in [Some(&storage), None] {
+            client.open(saved).await;
+            if saved.is_none() {
+                assert!(client.import(&snapshot).await.unwrap());
+            }
+            client.assert_consent_required().await;
+            let replay = client.draft(true, &[]).await;
+            assert!(replay.contains("Found it."));
+            assert!(!replay.contains("sentinel"));
+            client.close().await;
+        }
     });
 }
 

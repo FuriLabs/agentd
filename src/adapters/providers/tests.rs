@@ -94,8 +94,6 @@ fn ollama_encodes_each_tool_result_next_to_its_request() {
 #[test]
 fn planned_tools_cannot_be_advertised_even_by_a_misconfigured_grant() {
     for tool in [
-        Tool::Glob,
-        Tool::Grep,
         Tool::Patch,
         Tool::Question,
         Tool::Skill,
@@ -170,6 +168,36 @@ fn openai_requires_a_call_id_and_json_object_arguments() {
 }
 
 #[test]
+fn search_schemas_share_descriptions_and_reject_ungranted_calls() {
+    for protocol in [ProviderProtocol::Ollama, ProviderProtocol::OpenAiCompatible] {
+        for tool in [Tool::Glob, Tool::Grep] {
+            let body = protocol
+                .chat_request("model", &[], Tool::READ_ONLY, &Default::default())
+                .unwrap();
+            let function = body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["function"]["name"] == tool.name())
+                .expect("missing search tool");
+            let schema = &function["function"]["parameters"];
+            assert_eq!(function["function"]["description"], tool.description());
+            assert_eq!(schema["properties"]["limit"]["maximum"], 100);
+            assert_eq!(schema["properties"]["limit"]["default"], 30);
+            assert_eq!(
+                schema["properties"].get("include").is_some(),
+                tool == Tool::Grep
+            );
+            let reply:AssistantReply=serde_json::from_value(json!({"role":"assistant","tool_calls":[{"id":"one","type":"function","function":{"name":tool.name(),"arguments":{}}}]})).unwrap();
+            assert!(matches!(
+                reply.into_parts(protocol, &[Tool::Read]),
+                Err(ProviderError::UnexpectedToolRequest)
+            ));
+        }
+    }
+}
+
+#[test]
 fn writable_grant_advertises_strict_schemas_and_no_deferred_tools() {
     let root = TestWorkspace::new();
     let workspace = Workspace::new(
@@ -182,10 +210,12 @@ fn writable_grant_advertises_strict_schemas_and_no_deferred_tools() {
         .chat_request("model", &[], workspace.tools(), &Default::default())
         .unwrap();
     let tools = request["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 6);
     for (name, required) in [
         ("read", json!(["path"])),
         ("list", json!(["path"])),
+        ("glob", json!(["path", "pattern"])),
+        ("grep", json!(["path", "pattern"])),
         ("write", json!(["path", "content"])),
         ("edit", json!(["path", "old", "new"])),
     ] {
@@ -232,9 +262,44 @@ async fn ollama_returns_the_result_with_the_tool_name_and_object_arguments() {
     assert_eq!(requests[1]["messages"][2]["tool_name"], "read");
 }
 
+#[tokio::test]
+async fn ollama_can_correct_search_limits_before_the_final_answer() {
+    let search = |limit: i64| json!({"done":true,"message":{"role":"assistant","tool_calls":[{"function":{"name":"grep","arguments":{"path":".","pattern":"tea","limit":limit}}}]}});
+    let requests = notes_turn(
+        ProviderProtocol::Ollama,
+        [
+            search(-1),
+            search(200),
+            search(5),
+            json!({"done":true,"message":{"role":"assistant","content":"Found it"}}),
+        ],
+    )
+    .await;
+    let messages = &requests[3]["messages"];
+    for index in [2, 4] {
+        assert_eq!(
+            messages[index]["content"],
+            "Error: use a limit from 1 to 100"
+        );
+    }
+    assert!(messages[6]["content"].as_str().unwrap().contains("tea"));
+    assert!(requests[3].get("tools").is_none());
+}
+
 async fn read_notes(
     protocol: ProviderProtocol,
     replies: [serde_json::Value; 2],
+) -> Vec<serde_json::Value> {
+    let requests = notes_turn(protocol, replies).await;
+    assert_eq!(requests[1]["messages"][2]["role"], "tool");
+    assert_eq!(requests[1]["messages"][2]["content"], "1: tea\n");
+    assert!(requests[1].get("tools").is_none());
+    requests
+}
+
+async fn notes_turn<const N: usize>(
+    protocol: ProviderProtocol,
+    replies: [serde_json::Value; N],
 ) -> Vec<serde_json::Value> {
     let root = TestWorkspace::new();
     fs::write(root.0.join("notes"), "tea").unwrap();
@@ -257,7 +322,10 @@ async fn read_notes(
     };
     let mut chat = Conversation::new(SessionId::new(1), Records::default(), Default::default());
     let mut turn = input("Read notes");
-    turn.tools = crate::engine::conversation::ToolGrant::new(Box::new(workspace), 1);
+    turn.tools = crate::engine::conversation::ToolGrant::new(
+        Box::new(workspace),
+        u32::try_from(N - 1).unwrap(),
+    );
     let reply = chat
         .send(
             &RunCoordinator::default(),
@@ -275,11 +343,8 @@ async fn read_notes(
             .iter()
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["read", "list"]
+        ["read", "list", "glob", "grep"]
     );
-    assert_eq!(requests[1]["messages"][2]["role"], "tool");
-    assert_eq!(requests[1]["messages"][2]["content"], "1: tea\n");
-    assert!(requests[1].get("tools").is_none());
     requests
 }
 

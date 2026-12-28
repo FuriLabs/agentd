@@ -696,9 +696,9 @@ COMMAND_TABLE = [
     ("Chats & History", "/export", "/export FILE", "Export history via sealed memfd to new JSONL", False, cmd_export),
     ("Chats & History", "/import", "/import FILE", "Import JSONL into empty chat via sealed memfd", False, cmd_import),
 
-    ("Workspace & Runs", "/read", "/read DIR PROMPT", "Grant read-only workspace FD for one turn", False, cmd_read),
+    ("Workspace & Runs", "/read", "/read DIR PROMPT", "Allow reads, listings and recursive search for one turn", False, cmd_read),
     ("Workspace & Runs", "/steps", "/steps N", "Tool calls per workspace turn (1–10, default 5)", False, cmd_steps),
-    ("Workspace & Runs", "/write", "/write DIR PROMPT", "Allow reads and listings; approve each write or edit", False, cmd_write),
+    ("Workspace & Runs", "/write", "/write DIR PROMPT", "Allow reads, listings and recursive search; approve each write or edit", False, cmd_write),
     ("Workspace & Runs", "/approve", "/approve ID", "Approve pending write/edit within 120s", True, cmd_approve),
     ("Workspace & Runs", "/deny", "/deny ID", "Deny pending write/edit", True, cmd_deny),
     ("Workspace & Runs", "/amend", "/amend TEXT", "Queue a prompt amendment for active run", True, cmd_amend),

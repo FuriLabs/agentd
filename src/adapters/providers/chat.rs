@@ -2,6 +2,7 @@
 use super::ProviderProtocol;
 use crate::configs::files::{DEFAULT_LINES, MAX_LINES};
 use crate::configs::provider::MAX_CALL_ID_BYTES;
+use crate::configs::search::{DEFAULT_LIMIT, MAX_LIMIT, MAX_PATTERN_BYTES};
 use crate::core::conversation::{AssistantPart, Message, ToolOutcome, ToolRequest, UserPart};
 use crate::core::tools::Tool;
 use crate::engine::ports::provider::{CallIds, ProviderError, ProviderReplyPart};
@@ -28,13 +29,21 @@ impl ProviderProtocol {
                 json!({"path":string,"old":{"type":"string","minLength":1},"new":string}),
                 json!(["path", "old", "new"]),
             ),
-            Tool::Glob
-            | Tool::Grep
-            | Tool::Patch
-            | Tool::Question
-            | Tool::Skill
-            | Tool::Which
-            | Tool::Shell => return Err(ProviderError::UnsupportedInput),
+            Tool::Glob | Tool::Grep => {
+                let pattern = json!({"type":"string","minLength":1,"maxLength":MAX_PATTERN_BYTES});
+                let mut fields = json!({
+                    "path":{"type":"string","description":"Workspace directory, or . for the root."},
+                    "pattern":pattern,
+                    "limit":{"type":"integer","minimum":1,"maximum":MAX_LIMIT,"default":DEFAULT_LIMIT}
+                });
+                if tool == Tool::Grep {
+                    fields["include"] = pattern;
+                }
+                (fields, json!(["path", "pattern"]))
+            }
+            Tool::Patch | Tool::Question | Tool::Skill | Tool::Which | Tool::Shell => {
+                return Err(ProviderError::UnsupportedInput);
+            }
         };
         Ok(json!({"type":"function","function":{
             "name":tool.name(),"description":tool.description(),
