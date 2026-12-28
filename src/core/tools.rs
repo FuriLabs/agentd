@@ -5,8 +5,42 @@ use crate::configs::files::{DEFAULT_LINES, MAX_EDIT_BYTES, MAX_LINES, MAX_WRITE_
 use serde_json::{Map, Value};
 use std::path::{Component, Path};
 
-/// A validated call borrowing its arguments from the request.
+pub(crate) struct SearchArguments<'a> {
+    pub path: &'a str,
+    pub pattern: &'a str,
+    pub include: Option<&'a str>,
+    pub limit: Option<&'a serde_json::Number>,
+}
+
+impl SearchArguments<'_> {
+    fn parse(tool: Tool, args: &Map<String, Value>) -> Option<SearchArguments<'_>> {
+        let text = |key: &str| args.get(key)?.as_str().filter(|s| !s.contains('\0'));
+        let include = match args.get("include") {
+            Some(_) if tool == Tool::Grep => Some(text("include")?),
+            Some(_) => return None,
+            None => None,
+        };
+        let limit = match args.get("limit") {
+            Some(Value::Number(n)) if n.is_i64() || n.is_u64() => Some(n),
+            Some(_) => return None,
+            None => None,
+        };
+        if args.len() != 2 + usize::from(include.is_some()) + usize::from(limit.is_some()) {
+            return None;
+        }
+        Some(SearchArguments {
+            path: text("path")?,
+            pattern: text("pattern")?,
+            include,
+            limit,
+        })
+    }
+}
+
+/// A parsed call borrowing its arguments from the request.
 pub(crate) enum FileOperation<'a> {
+    Glob(SearchArguments<'a>),
+    Grep(SearchArguments<'a>),
     Read {
         path: &'a Path,
         offset: usize,
@@ -47,6 +81,12 @@ impl Tool {
         &[Self::Read, Self::List, Self::Write, Self::Edit];
 
     pub(crate) fn parse_arguments(self, args: &Map<String, Value>) -> Option<FileOperation<'_>> {
+        // Keep value errors recoverable as tool results.
+        match self {
+            Self::Glob => return SearchArguments::parse(self, args).map(FileOperation::Glob),
+            Self::Grep => return SearchArguments::parse(self, args).map(FileOperation::Grep),
+            _ => {}
+        }
         let text = |key: &str| args.get(key)?.as_str().filter(|s| !s.contains('\0'));
         let number = |key: &str, default| match args.get(key) {
             None => Some(default),
@@ -135,3 +175,6 @@ impl Tool {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

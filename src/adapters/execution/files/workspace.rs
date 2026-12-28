@@ -56,6 +56,10 @@ impl Workspace {
                 offset,
                 limit,
             } => self.read(path, offset, limit),
+            FileOperation::Glob(args) | FileOperation::Grep(args) => {
+                super::search::validate_search(&args, tool)?;
+                Err(WorkspaceError::Unavailable)
+            }
             FileOperation::List { path } => self.list(path),
             FileOperation::Write { path, content } => self.write(path, content),
             FileOperation::Edit { path, old, new } => self.edit(path, old, new),

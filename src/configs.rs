@@ -67,6 +67,12 @@ pub mod credentials {
     pub const CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 }
 
+pub(crate) mod search {
+    pub const MAX_PATTERN_BYTES: usize = 256;
+    pub const DEFAULT_LIMIT: usize = 30;
+    pub const MAX_LIMIT: usize = 100;
+}
+
 pub mod files {
     pub const MAX_PATH_BYTES: usize = 4095;
     pub const DEFAULT_LINES: usize = 100;

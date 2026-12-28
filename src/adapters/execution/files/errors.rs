@@ -2,6 +2,17 @@ use std::io;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum WorkspaceError {
+    #[error("use . or a relative directory without hidden, empty or dot components")]
+    SearchPath,
+    #[error(
+        "use a nonempty single-line pattern of at most {} bytes",
+        crate::configs::search::MAX_PATTERN_BYTES
+    )]
+    SearchPattern,
+    #[error("use a relative glob without braces, hidden, empty or dot components")]
+    InvalidGlob,
+    #[error("use a limit from 1 to {}", crate::configs::search::MAX_LIMIT)]
+    SearchLimit,
     #[error("file published but directory sync failed: {0}")]
     Published(#[source] io::Error),
     #[error("tool unavailable for this workspace")]

@@ -4,6 +4,7 @@ mod edit;
 mod errors;
 mod list;
 mod read;
+mod search;
 mod workspace;
 mod write;
 
