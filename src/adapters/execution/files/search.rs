@@ -20,6 +20,21 @@ pub(super) struct SearchResults<T> {
 }
 
 impl<T: SearchItem> SearchResults<T> {
+    // A late binary marker invalidates this file's items, not the I/O already spent.
+    pub fn collect_file(
+        &mut self,
+        scan: impl FnOnce(&mut Self) -> Result<(), SearchStopReason>,
+    ) -> Result<(), SearchStopReason> {
+        let count = self.items.len();
+        let serialized_bytes = self.serialized_bytes;
+        let result = scan(self);
+        if result == Err(SearchStopReason::Skipped) {
+            self.items.truncate(count);
+            self.serialized_bytes = serialized_bytes;
+        }
+        result
+    }
+
     pub fn new(limit: usize) -> Self {
         // Reserve the longest possible status before taking the first item.
         let serialized_bytes =
@@ -59,42 +74,65 @@ impl<T: SearchItem> SearchResults<T> {
     }
 }
 
-fn has_visible_components(path: &str) -> bool {
-    path.split('/')
-        .all(|part| !part.is_empty() && !part.starts_with('.'))
+pub(super) struct ValidatedSearch<'a> {
+    pub root: &'a str,
+    pub pattern: &'a str,
+    pub include: Option<&'a str>,
+    pub limit: usize,
 }
 
-pub(super) fn validate_search(
-    args: &SearchArguments<'_>,
-    tool: &Tool,
-) -> Result<usize, WorkspaceError> {
-    if args.path.len() > MAX_PATH_BYTES || (args.path != "." && !has_visible_components(args.path))
-    {
-        return Err(WorkspaceError::SearchPath);
+impl<'a> ValidatedSearch<'a> {
+    pub fn for_glob(args: &SearchArguments<'a>) -> Result<Self, WorkspaceError> {
+        Self::parse(args, Tool::Glob)
     }
-    for pattern in [Some(args.pattern), args.include].into_iter().flatten() {
-        if pattern.is_empty() || pattern.len() > MAX_PATTERN_BYTES || pattern.contains(['\r', '\n'])
+
+    pub fn for_grep(args: &SearchArguments<'a>) -> Result<Self, WorkspaceError> {
+        Self::parse(args, Tool::Grep)
+    }
+
+    fn has_visible_components(path: &str) -> bool {
+        path.split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.'))
+    }
+
+    fn parse(args: &SearchArguments<'a>, tool: Tool) -> Result<Self, WorkspaceError> {
+        if args.path.len() > MAX_PATH_BYTES
+            || (args.path != "." && !Self::has_visible_components(args.path))
         {
-            return Err(WorkspaceError::SearchPattern);
+            return Err(WorkspaceError::SearchPath);
         }
-    }
-    let glob = if *tool == Tool::Glob {
-        Some(args.pattern)
-    } else {
-        args.include
-    };
-    if let Some(pattern) = glob
-        && (pattern.contains(['{', '}']) || !has_visible_components(pattern))
-    {
-        return Err(WorkspaceError::InvalidGlob);
-    }
-    match args.limit {
-        None => Ok(DEFAULT_LIMIT),
-        Some(n) => n
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| (1..=MAX_LIMIT).contains(n))
-            .ok_or(WorkspaceError::SearchLimit),
+        for pattern in [Some(args.pattern), args.include].into_iter().flatten() {
+            if pattern.is_empty()
+                || pattern.len() > MAX_PATTERN_BYTES
+                || pattern.contains(['\r', '\n'])
+            {
+                return Err(WorkspaceError::SearchPattern);
+            }
+        }
+        let glob = if tool == Tool::Glob {
+            Some(args.pattern)
+        } else {
+            args.include
+        };
+        if let Some(pattern) = glob
+            && (pattern.contains(['{', '}']) || !Self::has_visible_components(pattern))
+        {
+            return Err(WorkspaceError::InvalidGlob);
+        }
+        let limit = match args.limit {
+            None => Ok(DEFAULT_LIMIT),
+            Some(n) => n
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| (1..=MAX_LIMIT).contains(n))
+                .ok_or(WorkspaceError::SearchLimit),
+        }?;
+        Ok(Self {
+            root: args.path,
+            pattern: args.pattern,
+            include: args.include,
+            limit,
+        })
     }
 }
 
@@ -133,7 +171,7 @@ mod tests {
             include: None,
             limit: None,
         };
-        assert_eq!(validate_search(&args, &Tool::Glob).unwrap(), 30);
+        assert_eq!(ValidatedSearch::for_glob(&args).unwrap().limit, 30);
         for path in [
             "",
             "/src",
@@ -148,7 +186,7 @@ mod tests {
         ] {
             args.path = path;
             assert!(matches!(
-                validate_search(&args, &Tool::Glob),
+                ValidatedSearch::for_glob(&args),
                 Err(WorkspaceError::SearchPath)
             ));
         }
@@ -170,10 +208,10 @@ mod tests {
                 include: None,
                 limit: None,
             };
-            assert!(validate_search(&args, &Tool::Glob).is_err());
-            assert!(validate_search(&args, &Tool::Grep).is_ok());
+            assert!(ValidatedSearch::for_glob(&args).is_err());
+            assert!(ValidatedSearch::for_grep(&args).is_ok());
             args.include = Some(pattern);
-            assert!(validate_search(&args, &Tool::Grep).is_err());
+            assert!(ValidatedSearch::for_grep(&args).is_err());
         }
     }
 
@@ -186,20 +224,20 @@ mod tests {
             include: None,
             limit: None,
         };
-        assert!(validate_search(&args, &Tool::Grep).is_ok());
+        assert!(ValidatedSearch::for_grep(&args).is_ok());
         for limit in [json!(-1), json!(0), json!(101), json!(u64::MAX)] {
             let args = SearchArguments {
                 limit: limit.as_number(),
                 ..args
             };
             assert!(matches!(
-                validate_search(&args, &Tool::Grep),
+                ValidatedSearch::for_grep(&args),
                 Err(WorkspaceError::SearchLimit)
             ));
         }
         for pattern in ["", "\n", "x\r", &format!("{exact}x")] {
             args.pattern = pattern;
-            assert!(validate_search(&args, &Tool::Grep).is_err());
+            assert!(ValidatedSearch::for_grep(&args).is_err());
         }
     }
 }

@@ -1,4 +1,5 @@
 use super::WorkspaceError;
+use super::search::ValidatedSearch;
 use crate::adapters::execution::WorkspaceAccess;
 use crate::core::conversation::{ToolOutcome, ToolRequest};
 use crate::core::tools::{FileOperation, Tool};
@@ -17,11 +18,6 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    #[expect(dead_code, reason = "pending bounded workspace text search")]
-    fn grep(&self, _pattern: &str) -> Result<String, WorkspaceError> {
-        todo!("Find text in files")
-    }
-
     #[expect(dead_code, reason = "pending patch preview and approval")]
     fn patch(&self, _path: &Path, _diff: &str) -> Result<String, WorkspaceError> {
         todo!("Apply approved changes to one file")
@@ -56,17 +52,12 @@ impl Workspace {
                 limit,
             } => self.read(path, offset, limit),
             FileOperation::Glob(args) => {
-                let limit = super::search::validate_search(&args, tool)?;
-                self.glob(
-                    args.path,
-                    args.pattern,
-                    limit,
-                    &mut super::traversal::SearchBudget::new(cancelled),
-                )
+                let search = ValidatedSearch::for_glob(&args)?;
+                self.glob(&search, &mut super::traversal::SearchBudget::new(cancelled))
             }
             FileOperation::Grep(args) => {
-                super::search::validate_search(&args, tool)?;
-                Err(WorkspaceError::Unavailable)
+                let search = ValidatedSearch::for_grep(&args)?;
+                self.grep(&search, &mut super::traversal::SearchBudget::new(cancelled))
             }
             FileOperation::List { path } => self.list(path),
             FileOperation::Write { path, content } => self.write(path, content),

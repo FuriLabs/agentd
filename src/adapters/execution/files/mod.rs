@@ -3,6 +3,7 @@
 mod edit;
 mod errors;
 mod glob;
+mod grep;
 mod list;
 mod read;
 mod search;

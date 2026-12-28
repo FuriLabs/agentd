@@ -1,6 +1,5 @@
 //! Walk one pinned directory at a time. Display paths never authorize an open.
 use super::{Workspace, WorkspaceError};
-#[cfg(test)]
 use crate::adapters::execution::WorkspaceAccess;
 use crate::configs::{files::MAX_PATH_BYTES, search::*};
 use rustix::fs::{Dir, Mode, OFlags, ResolveFlags, openat2};
@@ -13,6 +12,7 @@ use std::time::Instant;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum SearchStopReason {
+    ScanBytes,
     ResultBytes,
     Limit,
     Entries,
@@ -24,6 +24,7 @@ pub(super) enum SearchStopReason {
 
 pub(super) struct SearchBudget<'a> {
     pub(super) remaining_entries: usize,
+    pub(super) remaining_scan_bytes: u64,
     deadline: Instant,
     cancelled: &'a dyn Fn() -> bool,
     incomplete_reason: Option<SearchStopReason>,
@@ -33,6 +34,7 @@ impl<'a> SearchBudget<'a> {
     pub fn new(cancelled: &'a dyn Fn() -> bool) -> Self {
         Self {
             remaining_entries: MAX_ENTRIES,
+            remaining_scan_bytes: crate::configs::files::MAX_SCAN_BYTES,
             deadline: Instant::now() + TIMEOUT,
             cancelled,
             incomplete_reason: None,
@@ -61,16 +63,22 @@ impl<'a> SearchBudget<'a> {
             .ok_or(SearchStopReason::Entries)?;
         Ok(())
     }
+
+    pub(super) fn consume_scan_bytes(&mut self, count: usize) -> Result<(), SearchStopReason> {
+        self.remaining_scan_bytes = self
+            .remaining_scan_bytes
+            .checked_sub(count as u64)
+            .ok_or(SearchStopReason::ScanBytes)?;
+        Ok(())
+    }
 }
 
 pub(super) struct SearchEntry<'a> {
     pub path: &'a str,
     pub relative_path: &'a str,
-    #[cfg(test)]
     pinned: File,
 }
 
-#[cfg(test)]
 impl SearchEntry<'_> {
     pub fn reader(&self) -> Result<File, WorkspaceError> {
         Workspace::reopen_regular(&self.pinned, WorkspaceAccess::ReadOnly)
@@ -197,7 +205,6 @@ impl<'a> DirectoryWalker<'a> {
                 SearchEntry {
                     path: &self.path,
                     relative_path: &self.path[self.relative_path_offset..],
-                    #[cfg(test)]
                     pinned,
                 },
                 budget,

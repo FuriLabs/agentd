@@ -1,3 +1,4 @@
+use super::search::ValidatedSearch;
 use std::fs::{self, File};
 
 use super::Workspace;
@@ -22,6 +23,68 @@ fn call(workspace: &mut Workspace, name: &str, args: Value) -> ToolOutcome {
 }
 
 #[test]
+fn grep_filters_before_reading_and_preserves_literal_matches() {
+    let root = TestWorkspace::new();
+    fs::create_dir(root.0.join("src")).unwrap();
+    fs::write(root.0.join("src/a.txt"), vec![0; 100]).unwrap();
+    fs::write(root.0.join("src/b.rs"), "no\n.* .*\r\ncafé .*").unwrap();
+    let workspace = grant(&root, WorkspaceAccess::ReadOnly);
+    let mut budget = super::traversal::SearchBudget::new(&|| false);
+    budget.remaining_scan_bytes = 50;
+    let args = crate::core::tools::SearchArguments {
+        path: "src",
+        pattern: ".*",
+        include: Some("*.rs"),
+        limit: None,
+    };
+    let output = workspace
+        .grep(&ValidatedSearch::for_grep(&args).unwrap(), &mut budget)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).unwrap(),
+        json!({
+            "matches":[{"path":"src/b.rs","line":2,"preview":".* .*"},{"path":"src/b.rs","line":3,"preview":"café .*"}],
+            "complete":true
+        })
+    );
+}
+
+#[test]
+fn invalid_files_discard_hits_but_never_refund_scanned_bytes() {
+    let root = TestWorkspace::new();
+    fs::write(root.0.join("a"), b"hit\n\xff\n").unwrap();
+    fs::write(root.0.join("b"), b"hit\n\0\n").unwrap();
+    fs::write(root.0.join("c"), b"hit\n").unwrap();
+    let workspace = grant(&root, WorkspaceAccess::ReadOnly);
+    let args = crate::core::tools::SearchArguments {
+        path: ".",
+        pattern: "hit",
+        include: None,
+        limit: None,
+    };
+    let mut budget = super::traversal::SearchBudget::new(&|| false);
+    budget.remaining_scan_bytes = 12;
+    let output = workspace
+        .grep(&ValidatedSearch::for_grep(&args).unwrap(), &mut budget)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).unwrap(),
+        json!({"matches":[],"complete":false,"reason":"scan_bytes"})
+    );
+    assert_eq!(budget.remaining_scan_bytes, 0);
+    let output = workspace
+        .grep(
+            &ValidatedSearch::for_grep(&args).unwrap(),
+            &mut super::traversal::SearchBudget::new(&|| false),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).unwrap(),
+        json!({"matches":[{"path":"c","line":1,"preview":"hit"}],"complete":false,"reason":"skipped"})
+    );
+}
+
+#[test]
 fn glob_matches_relative_to_the_start_and_returns_readable_workspace_paths() {
     let root = TestWorkspace::new();
     fs::create_dir_all(root.0.join("src/sub.rs")).unwrap();
@@ -41,9 +104,12 @@ fn glob_matches_relative_to_the_start_and_returns_readable_workspace_paths() {
     ] {
         let output = workspace
             .glob(
-                "src",
-                pattern,
-                30,
+                &ValidatedSearch {
+                    root: "src",
+                    pattern,
+                    limit: 30,
+                    include: None,
+                },
                 &mut super::traversal::SearchBudget::new(&|| false),
             )
             .unwrap();
@@ -55,9 +121,12 @@ fn glob_matches_relative_to_the_start_and_returns_readable_workspace_paths() {
     assert!(
         workspace
             .glob(
-                "src",
-                "[unclosed",
-                30,
+                &ValidatedSearch {
+                    root: "src",
+                    pattern: "[unclosed",
+                    limit: 30,
+                    include: None
+                },
                 &mut super::traversal::SearchBudget::new(&|| false)
             )
             .is_err()
@@ -73,9 +142,12 @@ fn glob_can_find_a_file_beyond_the_list_limit() {
     let workspace = grant(&root, WorkspaceAccess::ReadOnly);
     let output = workspace
         .glob(
-            ".",
-            "item-109",
-            30,
+            &ValidatedSearch {
+                root: ".",
+                pattern: "item-109",
+                limit: 30,
+                include: None,
+            },
             &mut super::traversal::SearchBudget::new(&|| false),
         )
         .unwrap();
@@ -94,16 +166,29 @@ fn glob_stops_without_exposing_an_unsorted_directory_prefix() {
     let workspace = grant(&root, WorkspaceAccess::ReadOnly);
     let mut budget = super::traversal::SearchBudget::new(&|| false);
     budget.remaining_entries = 3;
-    let output = workspace.glob(".", "*", 1, &mut budget).unwrap();
+    let output = workspace
+        .glob(
+            &ValidatedSearch {
+                root: ".",
+                pattern: "*",
+                limit: 1,
+                include: None,
+            },
+            &mut budget,
+        )
+        .unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&output).unwrap(),
         json!({"paths":[],"complete":false,"reason":"entries"})
     );
     let output = workspace
         .glob(
-            ".",
-            "*",
-            1,
+            &ValidatedSearch {
+                root: ".",
+                pattern: "*",
+                limit: 1,
+                include: None,
+            },
             &mut super::traversal::SearchBudget::new(&|| false),
         )
         .unwrap();
