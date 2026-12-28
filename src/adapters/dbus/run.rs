@@ -3,7 +3,7 @@
 use super::{
     AgentError,
     chat::{Chat, ChatState},
-    tool::{Announcement, Decision, ObservedWorkspace, PendingApproval},
+    tool::{ApprovalDecision, ChatToolExecutor, PendingApproval, ToolAnnouncement},
 };
 use crate::adapters::{execution::files::Workspace, logging::ErrorReport, storage::Transcript};
 use crate::configs::dbus::EVENT_QUEUE;
@@ -15,6 +15,7 @@ use crate::core::{
 use crate::engine::{
     conversation::{Conversation, ConversationError, ToolGrant, TurnInput},
     ports::provider::{CallIds, Provider, ProviderError, ProviderReplyPart, TextSink},
+    ports::tools::ToolSummary,
     runs::RunId,
 };
 use crate::utils::random_u128;
@@ -23,7 +24,7 @@ use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
 use tokio::time::Instant;
 use zbus::{Variant, fdo, message::Header, object_server::SignalEmitter};
 
-pub(super) enum Operation {
+pub(super) enum RunOperation {
     Ask {
         prompt: String,
         share_history: bool,
@@ -38,7 +39,7 @@ pub(super) enum RunPhase {
     #[default]
     Idle,
     Active {
-        activity: Activity,
+        activity: RunActivity,
         amendment_bytes_left: usize,
         amendment: Option<String>,
     },
@@ -48,7 +49,7 @@ pub(super) enum RunPhase {
     Cancelled,
 }
 
-pub(super) enum Activity {
+pub(super) enum RunActivity {
     Starting,
     Thinking,
     Reading,
@@ -60,7 +61,7 @@ pub(super) enum Activity {
 impl RunPhase {
     fn started(amendment_bytes_left: usize) -> Self {
         Self::Active {
-            activity: Activity::Starting,
+            activity: RunActivity::Starting,
             amendment_bytes_left,
             amendment: None,
         }
@@ -74,7 +75,7 @@ impl RunPhase {
         match self {
             Self::Idle => "idle",
             Self::Active {
-                activity: Activity::Starting,
+                activity: RunActivity::Starting,
                 ..
             } => "started",
             Self::Active { .. } | Self::Cancelling => "progress",
@@ -87,11 +88,11 @@ impl RunPhase {
     pub(super) fn agent_status(&self) -> &'static str {
         match self {
             Self::Active { activity, .. } => match activity {
-                Activity::Starting | Activity::Thinking => "thinking",
-                Activity::Reading => "reading",
-                Activity::AwaitingApproval(..) => "awaiting-approval",
-                Activity::Writing => "writing",
-                Activity::Compacting => "compacting",
+                RunActivity::Starting | RunActivity::Thinking => "thinking",
+                RunActivity::Reading => "reading",
+                RunActivity::AwaitingApproval(..) => "awaiting-approval",
+                RunActivity::Writing => "writing",
+                RunActivity::Compacting => "compacting",
             },
             Self::Cancelling => "cancelling",
             _ => "idle",
@@ -106,7 +107,7 @@ impl RunPhase {
         let Self::Active { activity, .. } = self else {
             return false;
         };
-        let Activity::AwaitingApproval(pending) = activity else {
+        let RunActivity::AwaitingApproval(pending) = activity else {
             return false;
         };
         if pending.call_id != id {
@@ -114,12 +115,13 @@ impl RunPhase {
         }
         let expired = Instant::now() >= pending.deadline;
         let decision = match response {
-            _ if expired => Decision::Expired,
-            Some(true) => Decision::Approved,
-            Some(false) => Decision::Denied,
+            _ if expired => ApprovalDecision::Expired,
+            Some(true) => ApprovalDecision::Approved,
+            Some(false) => ApprovalDecision::Denied,
             None => return false,
         };
-        let Activity::AwaitingApproval(pending) = std::mem::replace(activity, Activity::Thinking)
+        let RunActivity::AwaitingApproval(pending) =
+            std::mem::replace(activity, RunActivity::Thinking)
         else {
             unreachable!()
         };
@@ -127,7 +129,7 @@ impl RunPhase {
             return false;
         }
         if response == Some(true) {
-            *activity = Activity::Writing;
+            *activity = RunActivity::Writing;
         }
         true
     }
@@ -173,37 +175,37 @@ impl RunPhase {
     }
 }
 
-pub(super) enum Event {
-    Activity(Activity),
+pub(super) enum RunEvent {
+    Activity(RunActivity),
     Delta(String),
-    ToolRequested(Announcement),
+    ToolRequested(ToolAnnouncement),
     ApprovalResolved(ToolCallId, oneshot::Sender<()>),
-    ToolCompleted(ToolCallId, bool),
+    ToolCompleted(ToolCallId, ToolSummary),
 }
 
-struct ObservedProvider {
+struct ProgressReportingProvider {
     inner: Box<dyn Provider>,
-    events: mpsc::Sender<Event>,
+    events: mpsc::Sender<RunEvent>,
 }
 
 #[async_trait::async_trait]
-impl TextSink for mpsc::Sender<Event> {
+impl TextSink for mpsc::Sender<RunEvent> {
     async fn push(&mut self, text: String) -> Result<(), ProviderError> {
-        self.send(Event::Delta(text))
+        self.send(RunEvent::Delta(text))
             .await
             .map_err(|_| ProviderError::Unavailable)
     }
 }
 
 #[async_trait::async_trait]
-impl Provider for ObservedProvider {
+impl Provider for ProgressReportingProvider {
     async fn complete(
         &mut self,
         messages: &[Message],
     ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
         let _ = self
             .events
-            .send(Event::Activity(Activity::Compacting))
+            .send(RunEvent::Activity(RunActivity::Compacting))
             .await;
         self.inner.complete(messages).await
     }
@@ -214,7 +216,10 @@ impl Provider for ObservedProvider {
         tools: &[Tool],
         ids: &CallIds,
     ) -> Result<Vec<ProviderReplyPart>, ProviderError> {
-        let _ = self.events.send(Event::Activity(Activity::Thinking)).await;
+        let _ = self
+            .events
+            .send(RunEvent::Activity(RunActivity::Thinking))
+            .await;
         if !tools.is_empty() {
             return self.inner.complete_with_tools(messages, tools, ids).await;
         }
@@ -229,7 +234,7 @@ impl Chat {
         &self,
         header: &Header<'_>,
         emitter: SignalEmitter<'_>,
-        operation: Operation,
+        operation: RunOperation,
     ) -> fdo::Result<String> {
         let conversation = self.reserve_conversation(header)?;
         let id = RunId::new(random_u128().map_err(|e| AgentError::RunId(e.into()))?);
@@ -277,11 +282,11 @@ impl Chat {
     /// Compaction has no user prompt, amendment or workspace.
     fn prepare_turn(
         &self,
-        operation: Operation,
+        operation: RunOperation,
         model: &str,
-        events: &mpsc::Sender<Event>,
+        events: &mpsc::Sender<RunEvent>,
     ) -> Option<TurnInput> {
-        let Operation::Ask {
+        let RunOperation::Ask {
             prompt,
             share_history,
             fields,
@@ -293,7 +298,7 @@ impl Chat {
         let state = Arc::clone(&self.state);
         let tools = workspace.and_then(|(workspace, limit)| {
             ToolGrant::new(
-                Box::new(ObservedWorkspace {
+                Box::new(ChatToolExecutor {
                     workspace,
                     events: events.clone(),
                 }),
@@ -316,7 +321,7 @@ impl Chat {
         mut conversation: OwnedMutexGuard<Conversation<Transcript>>,
         model: String,
         input: Option<TurnInput>,
-        events: mpsc::Sender<Event>,
+        events: mpsc::Sender<RunEvent>,
     ) -> Result<String, AgentError> {
         let account = {
             let state = self.lock_state()?;
@@ -335,7 +340,7 @@ impl Chat {
                 return Err(ProviderError::Unavailable.into());
             }
             let inner = (self.connect)(self.client.clone(), account.as_deref(), model).await?;
-            Ok(Box::new(ObservedProvider { inner, events }) as Box<dyn Provider>)
+            Ok(Box::new(ProgressReportingProvider { inner, events }) as Box<dyn Provider>)
         };
         let result = match input {
             Some(input) => conversation.send(&self.runs, id, input, connect).await,
@@ -368,7 +373,7 @@ impl Chat {
             && !matches!(
                 state.phase,
                 RunPhase::Active {
-                    activity: Activity::Starting,
+                    activity: RunActivity::Starting,
                     ..
                 } | RunPhase::Cancelling
             )
@@ -405,22 +410,22 @@ impl Chat {
         &self,
         emitter: &SignalEmitter<'_>,
         id: RunId,
-        mut receiver: mpsc::Receiver<Event>,
+        mut receiver: mpsc::Receiver<RunEvent>,
     ) {
         let run = id.as_u128().to_string();
         let mut announced = None;
         while let Some(event) = receiver.recv().await {
             let sent = match event {
-                Event::Activity(activity) => {
+                RunEvent::Activity(activity) => {
                     self.report_activity(emitter, id, activity).await;
                     continue;
                 }
-                Event::Delta(text) => Self::message_delta(emitter, &run, &text).await,
-                Event::ToolRequested(request) => self
+                RunEvent::Delta(text) => Self::message_delta(emitter, &run, &text).await,
+                RunEvent::ToolRequested(request) => self
                     .announce_tool(emitter, id, request)
                     .await
                     .map(|call| announced = call),
-                Event::ApprovalResolved(call, ack) => {
+                RunEvent::ApprovalResolved(call, ack) => {
                     if let Ok(mut state) = self.lock_state()
                         && state.run_id == Some(id)
                     {
@@ -430,12 +435,12 @@ impl Chat {
                     let _ = ack.send(());
                     continue;
                 }
-                Event::ToolCompleted(call, success) => {
+                RunEvent::ToolCompleted(call, summary) => {
                     if announced
                         .as_ref()
                         .is_some_and(|(current, _)| *current == call)
                     {
-                        Self::complete_announced(emitter, &run, announced.take(), success).await
+                        Self::complete_announced(emitter, &run, announced.take(), summary).await
                     } else {
                         continue;
                     }
@@ -446,7 +451,9 @@ impl Chat {
             }
         }
         // A panicking worker can close the queue with an announcement outstanding.
-        if let Err(error) = Self::complete_announced(emitter, &run, announced, false).await {
+        if let Err(error) =
+            Self::complete_announced(emitter, &run, announced, ToolSummary::Uncertain).await
+        {
             ErrorReport::log("run", "could not report interrupted tool", &error);
         }
     }
@@ -455,10 +462,11 @@ impl Chat {
         emitter: &SignalEmitter<'_>,
         run: &str,
         announced: Option<(ToolCallId, String)>,
-        success: bool,
+        summary: ToolSummary,
     ) -> zbus::Result<()> {
         if let Some((id, name)) = announced {
-            Self::tool_completed(emitter, run, id.as_u64(), &name, success).await?;
+            let (success, fields) = Self::tool_completion_fields(summary);
+            Self::tool_completed(emitter, run, id.as_u64(), &name, success, fields).await?;
         }
         Ok(())
     }
@@ -467,7 +475,7 @@ impl Chat {
         &self,
         emitter: &SignalEmitter<'_>,
         id: RunId,
-        activity: Activity,
+        activity: RunActivity,
     ) -> bool {
         if let Ok(mut state) = self.lock_state()
             && state.open
@@ -541,7 +549,7 @@ mod tests {
         let (sender, mut receiver) = oneshot::channel();
         let id = ToolCallId::new(42);
         let mut phase = RunPhase::Active {
-            activity: Activity::AwaitingApproval(PendingApproval {
+            activity: RunActivity::AwaitingApproval(PendingApproval {
                 call_id: id,
                 sender,
                 deadline: Instant::now(),
@@ -551,14 +559,17 @@ mod tests {
         };
         assert!(!phase.respond_to_tool(id, true));
         assert_eq!(phase.agent_status(), "thinking");
-        assert!(matches!(receiver.try_recv(), Ok(Decision::Expired)));
+        assert!(matches!(receiver.try_recv(), Ok(ApprovalDecision::Expired)));
     }
 
     #[test]
     fn a_decision_ends_the_approval_prompt_immediately() {
         let (sender, mut receiver) = oneshot::channel();
         let mut phase = RunPhase::Active {
-            activity: Activity::AwaitingApproval(PendingApproval::new(ToolCallId::new(42), sender)),
+            activity: RunActivity::AwaitingApproval(PendingApproval::new(
+                ToolCallId::new(42),
+                sender,
+            )),
             amendment_bytes_left: 0,
             amendment: None,
         };
@@ -567,6 +578,9 @@ mod tests {
         assert_eq!(phase.agent_status(), "writing");
         assert!(!phase.respond_to_tool(ToolCallId::new(42), false));
         assert_eq!(phase.agent_status(), "writing");
-        assert!(matches!(receiver.try_recv(), Ok(Decision::Approved)));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(ApprovalDecision::Approved)
+        ));
     }
 }

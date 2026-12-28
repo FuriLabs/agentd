@@ -1,5 +1,5 @@
-use super::search::SearchResults;
 use super::search::ValidatedSearch;
+use super::search::{SearchReport, SearchResults};
 use super::traversal::SearchBudget;
 use super::{Workspace, WorkspaceError};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -20,7 +20,7 @@ impl Workspace {
         &self,
         search: &ValidatedSearch<'_>,
         budget: &mut SearchBudget<'_>,
-    ) -> Result<String, WorkspaceError> {
+    ) -> Result<SearchReport, WorkspaceError> {
         let matcher = compile_glob_pattern(search.pattern)?;
         let mut results = SearchResults::<String>::new(search.limit);
         let reason = self.walk_files(search.root, budget, |entry, _| {

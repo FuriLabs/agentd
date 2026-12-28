@@ -1,9 +1,10 @@
 use super::WorkspaceError;
+use super::search::SearchReport;
 use super::search::ValidatedSearch;
 use crate::adapters::execution::WorkspaceAccess;
 use crate::core::conversation::{ToolOutcome, ToolRequest};
 use crate::core::tools::{FileOperation, Tool};
-use crate::engine::ports::tools::ToolExecutor;
+use crate::engine::ports::tools::{ToolExecution, ToolExecutor, ToolSummary};
 use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
 use std::fs::File;
 use std::io;
@@ -15,6 +16,18 @@ use std::path::Path;
 pub struct Workspace {
     pub(in crate::adapters::execution) directory: File,
     pub(in crate::adapters::execution) access: WorkspaceAccess,
+}
+
+impl From<SearchReport> for ToolExecution {
+    fn from(output: SearchReport) -> Self {
+        Self {
+            outcome: ToolOutcome::Succeeded(output.json),
+            summary: ToolSummary::Search {
+                count: output.count,
+                reason: output.reason.map(|reason| reason.code()),
+            },
+        }
+    }
 }
 
 impl Workspace {
@@ -36,13 +49,13 @@ impl Workspace {
         &self,
         request: &ToolRequest,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<String, WorkspaceError> {
+    ) -> Result<ToolExecution, WorkspaceError> {
         let tool = self
             .tools()
             .iter()
             .find(|tool| tool.name() == request.name())
             .ok_or(WorkspaceError::Unavailable)?;
-        match tool
+        let text = match tool
             .parse_arguments(request.arguments())
             .ok_or(WorkspaceError::Arguments)?
         {
@@ -53,16 +66,21 @@ impl Workspace {
             } => self.read(path, offset, limit),
             FileOperation::Glob(args) => {
                 let search = ValidatedSearch::for_glob(&args)?;
-                self.glob(&search, &mut super::traversal::SearchBudget::new(cancelled))
+                return self
+                    .glob(&search, &mut super::traversal::SearchBudget::new(cancelled))
+                    .map(Into::into);
             }
             FileOperation::Grep(args) => {
                 let search = ValidatedSearch::for_grep(&args)?;
-                self.grep(&search, &mut super::traversal::SearchBudget::new(cancelled))
+                return self
+                    .grep(&search, &mut super::traversal::SearchBudget::new(cancelled))
+                    .map(Into::into);
             }
             FileOperation::List { path } => self.list(path),
             FileOperation::Write { path, content } => self.write(path, content),
             FileOperation::Edit { path, old, new } => self.edit(path, old, new),
-        }
+        }?;
+        Ok(ToolOutcome::Succeeded(text).into())
     }
 
     fn open(&self, path: &Path, flags: OFlags) -> Result<File, WorkspaceError> {
@@ -116,11 +134,8 @@ impl ToolExecutor for Workspace {
         }
     }
 
-    fn execute(&mut self, request: &ToolRequest, cancelled: &dyn Fn() -> bool) -> ToolOutcome {
-        match self.dispatch(request, cancelled) {
-            Ok(result) => ToolOutcome::Succeeded(result),
-            Err(error @ WorkspaceError::Published(_)) => ToolOutcome::Uncertain(error.to_string()),
-            Err(error) => ToolOutcome::Failed(error.to_string()),
-        }
+    fn execute(&mut self, request: &ToolRequest, cancelled: &dyn Fn() -> bool) -> ToolExecution {
+        self.dispatch(request, cancelled)
+            .unwrap_or_else(ToolExecution::from)
     }
 }

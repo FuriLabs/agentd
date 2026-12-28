@@ -9,7 +9,7 @@ use crate::core::conversation::{
 use crate::core::history::HistoryEntry;
 use crate::engine::ports::history::Journal;
 use crate::engine::ports::provider::{CallIds, Provider, ProviderError, ProviderReplyPart};
-use crate::engine::ports::tools::{AuthorizationError, ToolExecutor};
+use crate::engine::ports::tools::{AuthorizationError, ToolExecution, ToolExecutor};
 use crate::engine::runs::{RunCancellation, RunEvent, RunEventKind, RunId, RunOutcome};
 use budget::ToolBudget;
 
@@ -20,7 +20,7 @@ struct Reply {
 
 struct StepFinalizer {
     id: ToolCallId,
-    outcome: ToolOutcome,
+    execution: ToolExecution,
 }
 
 impl ToolGrant {
@@ -28,17 +28,17 @@ impl ToolGrant {
         mut self,
         request: &ToolRequest,
         cancel: &RunCancellation<'_>,
-    ) -> Result<(Self, ToolOutcome), tokio::task::JoinError> {
+    ) -> Result<(Self, ToolExecution), tokio::task::JoinError> {
         let request = request.clone();
         let token = cancel.worker_token();
         tokio::task::spawn_blocking(move || {
             // Cancellation can arrive while this task waits for a worker.
-            let outcome = if token.is_cancelled() {
-                ToolOutcome::Failed("cancelled".into())
+            let execution = if token.is_cancelled() {
+                ToolOutcome::Failed("cancelled".into()).into()
             } else {
                 self.executor.execute(&request, &|| token.is_cancelled())
             };
-            (self, outcome)
+            (self, execution)
         })
         .await
     }
@@ -50,10 +50,8 @@ impl StepFinalizer {
         turn: &mut Turn<'_, S>,
         executor: &mut dyn ToolExecutor,
     ) -> Result<Message, ConversationError> {
-        executor
-            .completed(self.id, matches!(self.outcome, ToolOutcome::Succeeded(_)))
-            .await;
-        let result = Message::ToolResult(ToolResult::new(self.id, self.outcome));
+        executor.completed(self.id, self.execution.summary).await;
+        let result = Message::ToolResult(ToolResult::new(self.id, self.execution.outcome));
         turn.record_message(HistoryStage::ToolResult, result.clone(), None)
             .await?;
         Ok(result)
@@ -211,11 +209,13 @@ impl<'a, S: Journal> Turn<'a, S> {
             grant.executor.authorize(request).await
         };
         let work = match &authorization {
-            Err(error) => Ok((grant, ToolOutcome::Failed(error.to_string()))),
-            Ok(()) if cancel.is_requested() => Ok((grant, ToolOutcome::Failed("cancelled".into()))),
+            Err(error) => Ok((grant, ToolOutcome::Failed(error.to_string()).into())),
+            Ok(()) if cancel.is_requested() => {
+                Ok((grant, ToolOutcome::Failed("cancelled".into()).into()))
+            }
             Ok(()) => grant.execute(request, cancel).await,
         };
-        let (mut grant, outcome) = match work {
+        let (mut grant, execution) = match work {
             Ok(step) => step,
             Err(error) => {
                 // The executor was lost. The progress drain closes the outstanding signal.
@@ -228,11 +228,11 @@ impl<'a, S: Journal> Turn<'a, S> {
                 return Err(error.into());
             }
         };
-        let uncertain = matches!(outcome, ToolOutcome::Uncertain(_));
-        self.budget.charge_result(&outcome);
+        let uncertain = matches!(execution.outcome, ToolOutcome::Uncertain(_));
+        self.budget.charge_result(&execution.outcome);
         let result = StepFinalizer {
             id: request.id(),
-            outcome,
+            execution,
         }
         .finish(self, grant.executor.as_mut())
         .await?;

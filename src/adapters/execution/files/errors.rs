@@ -1,3 +1,5 @@
+use crate::core::conversation::ToolOutcome;
+use crate::engine::ports::tools::ToolExecution;
 use std::io;
 
 #[derive(Debug, thiserror::Error)]
@@ -42,5 +44,20 @@ pub(super) enum WorkspaceError {
 impl From<rustix::io::Errno> for WorkspaceError {
     fn from(error: rustix::io::Errno) -> Self {
         Self::Io(error.into())
+    }
+}
+
+impl From<WorkspaceError> for ToolExecution {
+    fn from(error: WorkspaceError) -> Self {
+        use WorkspaceError::*;
+        let message = error.to_string();
+        match error {
+            Published(_) => ToolOutcome::Uncertain(message).into(),
+            // Only these diagnostics are designed for the client.
+            SearchDirectory(_) | SearchPath | SearchPattern | InvalidGlob | SearchLimit
+            | Cancelled => Self::client_failure(message),
+            Io(_) | Unavailable | Arguments | InvalidPath | InvalidFile | InvalidText
+            | TooLarge | NotUnique | Changed => ToolOutcome::Failed(message).into(),
+        }
     }
 }

@@ -5,6 +5,12 @@ use crate::configs::{files::MAX_PATH_BYTES, search::*};
 use crate::core::tools::{SearchArguments, Tool};
 use serde_json::json;
 
+pub(super) struct SearchReport {
+    pub json: String,
+    pub count: u32,
+    pub reason: Option<SearchStopReason>,
+}
+
 pub(super) trait SearchItem: serde::Serialize + Ord {
     const KEY: &'static str;
 }
@@ -38,7 +44,7 @@ impl<T: SearchItem> SearchResults<T> {
     pub fn new(limit: usize) -> Self {
         // Reserve the longest possible status before taking the first item.
         let serialized_bytes =
-            json!({(T::KEY):[],"complete":false,"reason":SearchStopReason::ResultBytes})
+            json!({(T::KEY):[],"complete":false,"reason":SearchStopReason::ResultBytes.code()})
                 .to_string()
                 .len();
         Self {
@@ -64,13 +70,18 @@ impl<T: SearchItem> SearchResults<T> {
         Ok(())
     }
 
-    pub fn finish(mut self, reason: Option<SearchStopReason>) -> String {
+    pub fn finish(mut self, reason: Option<SearchStopReason>) -> SearchReport {
         self.items.sort_unstable();
+        let count = u32::try_from(self.items.len()).expect("search result limit fits in u32");
         let mut output = json!({(T::KEY):self.items,"complete":reason.is_none()});
         if let Some(reason) = reason {
-            output["reason"] = json!(reason);
+            output["reason"] = json!(reason.code());
         }
-        output.to_string()
+        SearchReport {
+            json: output.to_string(),
+            count,
+            reason,
+        }
     }
 }
 
@@ -149,14 +160,14 @@ mod tests {
         results.push("a".repeat(remaining - 3)).unwrap();
         let reason = results.push("b".into()).unwrap_err();
         assert_eq!(reason, SearchStopReason::ResultBytes);
-        assert_eq!(results.finish(Some(reason)).len(), MAX_RESULT_BYTES);
+        assert_eq!(results.finish(Some(reason)).json.len(), MAX_RESULT_BYTES);
     }
 
     #[test]
     fn escaped_first_hit_must_fit_with_the_partial_status() {
         let mut results = SearchResults::<String>::new(30);
         let reason = results.push("\u{1}".repeat(MAX_PATH_BYTES)).unwrap_err();
-        let output = results.finish(Some(reason));
+        let output = results.finish(Some(reason)).json;
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&output).unwrap(),
             json!({"complete":false,"reason":"result_bytes","paths":[]})

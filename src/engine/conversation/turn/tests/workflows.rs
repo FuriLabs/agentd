@@ -12,7 +12,7 @@ use crate::core::conversation::{
 use crate::core::history::HistoryEntry;
 use crate::engine::conversation::{Conversation, ToolGrant};
 use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart};
-use crate::engine::ports::tools::ToolExecutor;
+use crate::engine::ports::tools::{ToolExecution, ToolExecutor};
 use crate::engine::runs::{RunCoordinator, RunEvent, RunEventKind, RunId, RunOutcome, SessionId};
 
 struct FakeProvider {
@@ -170,11 +170,11 @@ struct CountItems {
 }
 
 impl ToolExecutor for CountItems {
-    fn execute(&mut self, request: &ToolRequest, _: &dyn Fn() -> bool) -> ToolOutcome {
+    fn execute(&mut self, request: &ToolRequest, _: &dyn Fn() -> bool) -> ToolExecution {
         self.requests.lock().unwrap().push(request.clone());
         assert_eq!(request.name(), "count_items");
         let items = request.arguments()["items"].as_array().unwrap();
-        ToolOutcome::Succeeded(items.len().to_string())
+        ToolOutcome::Succeeded(items.len().to_string()).into()
     }
 }
 

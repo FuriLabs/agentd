@@ -1,6 +1,6 @@
 use super::{
     chat::Chat,
-    run::{Activity, Event},
+    run::{RunActivity, RunEvent},
 };
 use crate::adapters::execution::files::Workspace;
 use crate::configs::dbus::APPROVAL_TIMEOUT;
@@ -8,7 +8,7 @@ use crate::core::{
     conversation::{ToolCallId, ToolOutcome, ToolRequest},
     tools::Tool,
 };
-use crate::engine::ports::tools::{AuthorizationError, ToolExecutor};
+use crate::engine::ports::tools::{AuthorizationError, ToolExecution, ToolExecutor, ToolSummary};
 use crate::engine::runs::RunId;
 use std::collections::HashMap;
 use tokio::sync::{mpsc, oneshot};
@@ -28,12 +28,12 @@ impl Tools {
     }
 }
 
-pub(super) struct ObservedWorkspace {
+pub(super) struct ChatToolExecutor {
     pub(super) workspace: Workspace,
-    pub(super) events: mpsc::Sender<Event>,
+    pub(super) events: mpsc::Sender<RunEvent>,
 }
 
-pub(super) enum Decision {
+pub(super) enum ApprovalDecision {
     Approved,
     Denied,
     Expired,
@@ -41,12 +41,12 @@ pub(super) enum Decision {
 
 pub(super) struct PendingApproval {
     pub call_id: ToolCallId,
-    pub sender: oneshot::Sender<Decision>,
+    pub sender: oneshot::Sender<ApprovalDecision>,
     pub deadline: Instant,
 }
 
 impl PendingApproval {
-    pub fn new(call_id: ToolCallId, sender: oneshot::Sender<Decision>) -> Self {
+    pub fn new(call_id: ToolCallId, sender: oneshot::Sender<ApprovalDecision>) -> Self {
         Self {
             call_id,
             sender,
@@ -55,12 +55,46 @@ impl PendingApproval {
     }
 }
 
-pub(super) struct Announcement {
+pub(super) struct ToolAnnouncement {
     pub id: ToolCallId,
     pub name: String,
     pub arguments: HashMap<String, OwnedVariant>,
-    pub approval: Option<oneshot::Sender<Decision>>,
+    pub approval: Option<oneshot::Sender<ApprovalDecision>>,
     pub ack: oneshot::Sender<Instant>,
+}
+
+impl ToolAnnouncement {
+    fn from_request(
+        request: &ToolRequest,
+        approval: Option<oneshot::Sender<ApprovalDecision>>,
+        ack: oneshot::Sender<Instant>,
+    ) -> Result<Self, AuthorizationError> {
+        Ok(Self {
+            id: request.id(),
+            name: request.name().to_owned(),
+            arguments: Self::encode_arguments(request)?,
+            approval,
+            ack,
+        })
+    }
+
+    fn encode_arguments(
+        request: &ToolRequest,
+    ) -> Result<HashMap<String, OwnedVariant>, AuthorizationError> {
+        let mut arguments = HashMap::with_capacity(request.arguments().len());
+        for (key, value) in request.arguments() {
+            let argument = if let Some(text) = value.as_str() {
+                OwnedVariant::from(zbus::Str::from(text.to_owned()))
+            } else if let Some(unsigned) = value.as_u64() {
+                OwnedVariant::from(unsigned)
+            } else {
+                // Invalid search limits still get a paired, correctable tool result.
+                OwnedVariant::from(value.as_i64().ok_or(AuthorizationError::InvalidArgument)?)
+            };
+            arguments.insert(key.clone(), argument);
+        }
+        Ok(arguments)
+    }
 }
 
 impl Chat {
@@ -78,15 +112,19 @@ impl Chat {
         &self,
         emitter: &zbus::object_server::SignalEmitter<'_>,
         run: RunId,
-        request: Announcement,
+        request: ToolAnnouncement,
     ) -> zbus::Result<Option<(ToolCallId, String)>> {
-        let (activity, deadline) = match request.approval {
+        let (activity, deadline, timeout) = match request.approval {
             Some(sender) => {
                 let pending = PendingApproval::new(request.id, sender);
                 let deadline = pending.deadline;
-                (Activity::AwaitingApproval(pending), deadline)
+                (
+                    RunActivity::AwaitingApproval(pending),
+                    deadline,
+                    APPROVAL_TIMEOUT.as_secs(),
+                )
             }
-            None => (Activity::Reading, Instant::now()),
+            None => (RunActivity::Reading, Instant::now(), 0),
         };
         if !self.report_activity(emitter, run, activity).await {
             drop(request.ack);
@@ -98,11 +136,13 @@ impl Chat {
             request.id.as_u64(),
             &request.name,
             request.arguments,
+            timeout,
         )
         .await;
         if let Err(error) = sent {
             drop(request.ack);
-            self.report_activity(emitter, run, Activity::Thinking).await;
+            self.report_activity(emitter, run, RunActivity::Thinking)
+                .await;
             return Err(error);
         }
         // Even if the waiter disappeared, the owner is owed a completion.
@@ -111,33 +151,16 @@ impl Chat {
     }
 }
 
-impl ObservedWorkspace {
+impl ChatToolExecutor {
     async fn notify_request(
         &self,
         request: &ToolRequest,
-        approval: Option<oneshot::Sender<Decision>>,
+        approval: Option<oneshot::Sender<ApprovalDecision>>,
     ) -> Result<Instant, AuthorizationError> {
-        let mut arguments = HashMap::with_capacity(request.arguments().len());
-        for (key, value) in request.arguments() {
-            let argument = if let Some(text) = value.as_str() {
-                OwnedVariant::from(zbus::Str::from(text.to_owned()))
-            } else if let Some(unsigned) = value.as_u64() {
-                OwnedVariant::from(unsigned)
-            } else {
-                // Invalid search limits still get a paired, correctable tool result.
-                OwnedVariant::from(value.as_i64().ok_or(AuthorizationError::InvalidArgument)?)
-            };
-            arguments.insert(key.clone(), argument);
-        }
         let (ack, announced) = oneshot::channel();
+        let announcement = ToolAnnouncement::from_request(request, approval, ack)?;
         self.events
-            .send(Event::ToolRequested(Announcement {
-                id: request.id(),
-                name: request.name().to_owned(),
-                arguments,
-                approval,
-                ack,
-            }))
+            .send(RunEvent::ToolRequested(announcement))
             .await
             .map_err(|_| AuthorizationError::Closed)?;
         announced.await.map_err(|_| AuthorizationError::Closed)
@@ -166,7 +189,7 @@ impl ObservedWorkspace {
     async fn publish_decision(&self, id: ToolCallId) -> Result<(), AuthorizationError> {
         let (ack, published) = oneshot::channel();
         self.events
-            .send(Event::ApprovalResolved(id, ack))
+            .send(RunEvent::ApprovalResolved(id, ack))
             .await
             .map_err(|_| AuthorizationError::Closed)?;
         published.await.map_err(|_| AuthorizationError::Closed)
@@ -174,19 +197,19 @@ impl ObservedWorkspace {
 
     fn approval_result(
         tool: Tool,
-        result: Result<Decision, oneshot::error::RecvError>,
+        result: Result<ApprovalDecision, oneshot::error::RecvError>,
     ) -> Result<(), AuthorizationError> {
         match result {
-            Ok(Decision::Approved) => Ok(()),
-            Ok(Decision::Denied) => Err(AuthorizationError::Denied(tool)),
-            Ok(Decision::Expired) => Err(AuthorizationError::TimedOut(tool)),
+            Ok(ApprovalDecision::Approved) => Ok(()),
+            Ok(ApprovalDecision::Denied) => Err(AuthorizationError::Denied(tool)),
+            Ok(ApprovalDecision::Expired) => Err(AuthorizationError::TimedOut(tool)),
             Err(_) => Err(AuthorizationError::Cancelled(tool)),
         }
     }
 }
 
 #[async_trait::async_trait]
-impl ToolExecutor for ObservedWorkspace {
+impl ToolExecutor for ChatToolExecutor {
     fn tools(&self) -> &[Tool] {
         self.workspace.tools()
     }
@@ -207,12 +230,37 @@ impl ToolExecutor for ObservedWorkspace {
         }
     }
 
-    async fn completed(&mut self, id: ToolCallId, success: bool) {
+    async fn completed(&mut self, id: ToolCallId, summary: ToolSummary) {
         // Preserve the journal outcome even if the owner disconnected.
-        let _ = self.events.send(Event::ToolCompleted(id, success)).await;
+        let _ = self.events.send(RunEvent::ToolCompleted(id, summary)).await;
     }
 
-    fn execute(&mut self, request: &ToolRequest, cancelled: &dyn Fn() -> bool) -> ToolOutcome {
+    fn execute(&mut self, request: &ToolRequest, cancelled: &dyn Fn() -> bool) -> ToolExecution {
         self.workspace.execute(request, cancelled)
+    }
+}
+
+impl Chat {
+    pub(super) fn tool_completion_fields(
+        summary: ToolSummary,
+    ) -> (bool, HashMap<String, OwnedVariant>) {
+        match summary {
+            ToolSummary::Succeeded => (true, HashMap::new()),
+            ToolSummary::Search { count, reason } => {
+                let mut fields = HashMap::from([
+                    ("count".into(), count.into()),
+                    ("complete".into(), reason.is_none().into()),
+                ]);
+                if let Some(reason) = reason {
+                    fields.insert("reason".into(), zbus::Str::from(reason).into());
+                }
+                (true, fields)
+            }
+            ToolSummary::Failed(message) => (
+                false,
+                HashMap::from([("error".into(), zbus::Str::from(message).into())]),
+            ),
+            ToolSummary::Uncertain => (false, HashMap::from([("uncertain".into(), true.into())])),
+        }
     }
 }

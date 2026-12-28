@@ -18,6 +18,33 @@ use crate::tests::{chat_server, workspace::TestWorkspace};
 use crate::configs::dbus::{PATH, SERVICE};
 const SESSION: &str = "8";
 
+type SignalFields = std::collections::HashMap<String, zbus::OwnedVariant>;
+type ToolRequestSignal = (String, u64, String, SignalFields, u64);
+type ToolCompletionSignal = (String, u64, String, bool, SignalFields);
+
+fn decode_tool_completion(event: &zbus::Message) -> (String, u64, String, bool) {
+    let (run, call, name, ok, _) = event.body().deserialize::<ToolCompletionSignal>().unwrap();
+    (run, call, name, ok)
+}
+
+type WorkspaceArgs<'a> = (
+    &'a str,
+    bool,
+    Vec<(&'a str, &'a str, &'a str)>,
+    Fd<'a>,
+    &'a str,
+    u32,
+);
+
+fn workspace_args<'a>(
+    prompt: &'a str,
+    dir: &'a File,
+    access: &'a str,
+    limit: u32,
+) -> WorkspaceArgs<'a> {
+    (prompt, false, Vec::new(), Fd::from(dir), access, limit)
+}
+
 struct Bus(Child);
 
 #[test]
@@ -361,8 +388,8 @@ fn invalid_workspace_reports_the_grant_that_failed() {
             .chat()
             .await
             .call::<_, _, String>(
-                "AskWithReadOnlyWorkspace",
-                &("Read notes", false, Fd::from(&file), 1u32),
+                "AskWithWorkspace",
+                &workspace_args("Read notes", &file, "read", 1),
             )
             .await
             .unwrap_err();
@@ -472,8 +499,8 @@ async fn request_change(
     let mut requests = chat.receive_signal("ToolRequested").await.unwrap();
     let run: String = chat
         .call(
-            "AskWithWriteWorkspace",
-            &(prompt, false, Fd::from(&dir), 1u32),
+            "AskWithWorkspace",
+            &workspace_args(prompt, &dir, "write", 1),
         )
         .await
         .unwrap();
@@ -482,15 +509,8 @@ async fn request_change(
         event.header().destination().unwrap().as_str(),
         chat.connection().unique_name().unwrap().as_str()
     );
-    let (id, call, name, args) = event
-        .body()
-        .deserialize::<(
-            String,
-            u64,
-            String,
-            std::collections::HashMap<String, zbus::OwnedVariant>,
-        )>()
-        .unwrap();
+    let (id, call, name, args, timeout) = event.body().deserialize::<ToolRequestSignal>().unwrap();
+    assert_eq!(timeout, 120);
     assert_eq!(id, run);
     assert_eq!(name, tool);
     assert_eq!(args["path"].downcast_ref::<&str>().unwrap(), "note.txt");
@@ -532,10 +552,7 @@ async fn complete_write(client: &Client, workspace: &TestWorkspace, approve: boo
     );
     let event = completed.next().await.unwrap();
     assert_eq!(
-        event
-            .body()
-            .deserialize::<(String, u64, String, bool)>()
-            .unwrap(),
+        decode_tool_completion(&event),
         (run.clone(), call, "write".into(), approve)
     );
     assert_eq!(Client::answer(&chat, &run, &mut done).await, "Done.");
@@ -613,22 +630,16 @@ fn cancellation_or_disconnect_after_search_never_approves_an_edit() {
             let dir = File::open(&workspace.0).unwrap();
             let _: String = chat
                 .call(
-                    "AskWithWriteWorkspace",
-                    &("Change tea", false, Fd::from(&dir), 2u32),
+                    "AskWithWorkspace",
+                    &workspace_args("Change tea", &dir, "write", 2),
                 )
                 .await
                 .unwrap();
             for name in ["grep", "edit"] {
                 let signal = requests.next().await.unwrap();
-                let (_, _, tool, _) = signal
-                    .body()
-                    .deserialize::<(
-                        String,
-                        u64,
-                        String,
-                        std::collections::HashMap<String, zbus::OwnedVariant>,
-                    )>()
-                    .unwrap();
+                let (_, _, tool, _, timeout) =
+                    signal.body().deserialize::<ToolRequestSignal>().unwrap();
+                assert_eq!(timeout, if name == "edit" { 120 } else { 0 });
                 assert_eq!(tool, name);
             }
             assert_eq!(
@@ -682,10 +693,7 @@ fn cancelling_a_pending_write_revokes_approval() {
         cancelled.next().await.unwrap();
         let event = completed.next().await.unwrap();
         assert_eq!(
-            event
-                .body()
-                .deserialize::<(String, u64, String, bool)>()
-                .unwrap(),
+            decode_tool_completion(&event),
             (run.clone(), call, "write".into(), false)
         );
         assert!(
@@ -727,22 +735,14 @@ fn a_workspace_run_can_inspect_edit_and_verify_a_file() {
         let mut completed = chat.receive_signal("ToolCompleted").await.unwrap();
         let run: String = chat
             .call(
-                "AskWithWriteWorkspace",
-                &("Inspect and update", false, Fd::from(&dir), 4u32),
+                "AskWithWorkspace",
+                &workspace_args("Inspect and update", &dir, "write", 4),
             )
             .await
             .unwrap();
         for name in ["list", "read", "edit", "read"] {
             let event = requests.next().await.unwrap();
-            let (id, call, tool, _) = event
-                .body()
-                .deserialize::<(
-                    String,
-                    u64,
-                    String,
-                    std::collections::HashMap<String, zbus::OwnedVariant>,
-                )>()
-                .unwrap();
+            let (id, call, tool, _, _) = event.body().deserialize::<ToolRequestSignal>().unwrap();
             assert_eq!(id, run);
             assert_eq!(tool, name);
             if name == "edit" {
@@ -753,13 +753,7 @@ fn a_workspace_run_can_inspect_edit_and_verify_a_file() {
                 );
             }
             let event = completed.next().await.unwrap();
-            assert_eq!(
-                event
-                    .body()
-                    .deserialize::<(String, u64, String, bool)>()
-                    .unwrap(),
-                (id, call, tool, true)
-            );
+            assert_eq!(decode_tool_completion(&event), (id, call, tool, true));
         }
         assert_eq!(Client::answer(&chat, &run, &mut done).await, "Verified.");
         assert_eq!(std::fs::read_to_string(path).unwrap(), "tea\n");
@@ -785,10 +779,13 @@ fn denying_the_second_change_keeps_the_first_and_stops_tools() {
             ],
         );
         let chat = client.chat_with_provider(port).await;
-        for method in ["AskWithReadOnlyWorkspace", "AskWithWriteWorkspace"] {
+        for access in ["read", "write"] {
             for limit in [0, 11, u32::MAX] {
                 let error = chat
-                    .call::<_, _, String>(method, &("invalid", false, Fd::from(&dir), limit))
+                    .call::<_, _, String>(
+                        "AskWithWorkspace",
+                        &workspace_args("invalid", &dir, access, limit),
+                    )
                     .await
                     .unwrap_err();
                 assert!(error.to_string().contains("InvalidArgs"), "{error}");
@@ -798,23 +795,17 @@ fn denying_the_second_change_keeps_the_first_and_stops_tools() {
         let mut requests = chat.receive_signal("ToolRequested").await.unwrap();
         let run: String = chat
             .call(
-                "AskWithWriteWorkspace",
-                &("Create then edit", false, Fd::from(&dir), 10u32),
+                "AskWithWorkspace",
+                &workspace_args("Create then edit", &dir, "write", 10),
             )
             .await
             .unwrap();
         let mut previous = None;
         for name in ["write", "edit"] {
             let event = requests.next().await.unwrap();
-            let (id, call, tool, _) = event
-                .body()
-                .deserialize::<(
-                    String,
-                    u64,
-                    String,
-                    std::collections::HashMap<String, zbus::OwnedVariant>,
-                )>()
-                .unwrap();
+            let (id, call, tool, _, timeout) =
+                event.body().deserialize::<ToolRequestSignal>().unwrap();
+            assert_eq!(timeout, 120);
             assert_eq!(id, run);
             assert_eq!(tool, name);
             if let Some(stale) = previous {
@@ -872,6 +863,71 @@ fn tool_catalog_matches_the_workspace_search_schemas() {
 }
 
 #[test]
+fn workspace_turn_rejects_unknown_access_and_context_before_admission() {
+    with_agent(async |client| {
+        client.open(None).await;
+        let chat = client.chat().await;
+        let workspace = TestWorkspace::new();
+        let dir = File::open(&workspace.0).unwrap();
+        for (scope, access, steps) in [
+            ("turn", "admin", 1u32),
+            ("unknown", "read", 1),
+            ("turn", "write", 0),
+        ] {
+            let error = chat
+                .call::<_, _, String>(
+                    "AskWithWorkspace",
+                    &(
+                        "test",
+                        false,
+                        vec![(scope, "hint", "private")],
+                        Fd::from(&dir),
+                        access,
+                        steps,
+                    ),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(dbus_error(error), fdo::Error::InvalidArgs(_)));
+        }
+        assert!(client.export().await.unwrap().is_empty());
+    });
+}
+
+#[test]
+fn read_failures_do_not_expose_os_diagnostics_in_completion_signals() {
+    with_agent(async |client| {
+        client.open(None).await;
+        let workspace = TestWorkspace::new();
+        let dir = File::open(&workspace.0).unwrap();
+        let (port, server) = chat_server::serve_tool_turn(
+            "/chat",
+            [
+                tool_proposal("read", json!({"path":"missing"})),
+                json!({"choices":[{"message":{"role":"assistant","content":"Unavailable."}}]}),
+            ],
+        );
+        let chat = client.chat_with_provider(port).await;
+        let mut completed = chat.receive_signal("ToolCompleted").await.unwrap();
+        let mut done = chat.receive_signal("RunCompleted").await.unwrap();
+        let run: String = chat
+            .call("AskWithWorkspace", &workspace_args("Read", &dir, "read", 1))
+            .await
+            .unwrap();
+        let event = completed.next().await.unwrap();
+        let (_, _, _, success, fields) =
+            event.body().deserialize::<ToolCompletionSignal>().unwrap();
+        assert!(!success);
+        assert_eq!(
+            fields,
+            SignalFields::from([("error".into(), zbus::Str::from("tool failed").into())])
+        );
+        assert_eq!(Client::answer(&chat, &run, &mut done).await, "Unavailable.");
+        server.join().unwrap();
+    });
+}
+
+#[test]
 fn search_results_stay_out_of_replay_after_reopen_and_import() {
     with_agent(async |client| {
         let storage = TestWorkspace::new();
@@ -891,7 +947,7 @@ fn search_results_stay_out_of_replay_after_reopen_and_import() {
                 tool_proposal("glob", json!({"path":".","pattern":"**/*.txt"})),
                 grep(-1),
                 grep(200),
-                grep(10),
+                grep(1),
                 tool_proposal("read", json!({"path":"notes.txt"})),
                 json!({"choices":[{"message":{"role":"assistant","content":"Found it."}}]}),
             ],
@@ -902,8 +958,15 @@ fn search_results_stay_out_of_replay_after_reopen_and_import() {
         let mut completed = chat.receive_signal("ToolCompleted").await.unwrap();
         let run: String = chat
             .call(
-                "AskWithReadOnlyWorkspace",
-                &("Find text", false, Fd::from(&dir), 5u32),
+                "AskWithWorkspace",
+                &(
+                    "Find text",
+                    false,
+                    vec![("turn", "hint", "context-sentinel")],
+                    Fd::from(&dir),
+                    "read",
+                    5u32,
+                ),
             )
             .await
             .unwrap();
@@ -919,45 +982,38 @@ fn search_results_stay_out_of_replay_after_reopen_and_import() {
                 event.header().destination().unwrap().as_str(),
                 chat.connection().unique_name().unwrap().as_str()
             );
-            let (id, call, tool, _) = event
-                .body()
-                .deserialize::<(
-                    String,
-                    u64,
-                    String,
-                    std::collections::HashMap<String, zbus::OwnedVariant>,
-                )>()
-                .unwrap();
+            let (id, call, tool, _, timeout) =
+                event.body().deserialize::<ToolRequestSignal>().unwrap();
+            assert_eq!(timeout, 0);
             assert_eq!(id, run);
             assert_eq!(tool, name);
-            let event = completed.next().await.unwrap();
-            assert_eq!(
-                event
-                    .body()
-                    .deserialize::<(String, u64, String, bool)>()
-                    .unwrap(),
-                (id, call, tool, ok)
-            );
+            let summary = completed.next().await.unwrap();
+            assert_eq!(summary.header().destination(), event.header().destination());
+            let (rid, cid, label, success, fields) = summary
+                .body()
+                .deserialize::<ToolCompletionSignal>()
+                .unwrap();
+            assert_eq!((rid, cid, label, success), (id, call, tool, ok));
+            assert_search_turn_summary(name, ok, &fields);
         }
         assert_eq!(Client::answer(&chat, &run, &mut done).await, "Found it.");
         let requests = server.join().unwrap();
-        let messages = &requests[5]["messages"];
+        let results: Vec<_> = requests[5]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .map(|message| message["content"].as_str().unwrap())
+            .collect();
+        assert!(requests[0].to_string().contains("context-sentinel"));
+        assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 4);
         assert!(requests[5].get("tools").is_none());
-        assert!(
-            messages[2]["content"]
-                .as_str()
-                .unwrap()
-                .contains("notes.txt")
-        );
-        assert_eq!(messages[4]["content"], "Error: use a limit from 1 to 100");
-        assert_eq!(messages[6]["content"], messages[4]["content"]);
-        assert!(
-            messages[8]["content"]
-                .as_str()
-                .unwrap()
-                .contains("private-sentinel")
-        );
-        assert_eq!(messages[10]["content"], "1: private-sentinel\n");
+        assert_eq!(results.len(), 5);
+        assert!(results[0].contains("notes.txt"));
+        assert_eq!(results[1], "Error: use a limit from 1 to 100");
+        assert_eq!(results[2], results[1]);
+        assert!(results[3].contains("private-sentinel"));
+        assert_eq!(results[4], "1: private-sentinel\n");
         assert!(
             String::from_utf8(client.export().await.unwrap())
                 .unwrap()
@@ -977,6 +1033,27 @@ fn search_results_stay_out_of_replay_after_reopen_and_import() {
             client.close().await;
         }
     });
+}
+
+fn assert_search_turn_summary(tool: &str, success: bool, fields: &SignalFields) {
+    let expected: SignalFields = match (tool, success) {
+        ("read", true) => SignalFields::new(),
+        ("glob", true) => SignalFields::from([
+            ("count".into(), 1u32.into()),
+            ("complete".into(), true.into()),
+        ]),
+        ("grep", true) => SignalFields::from([
+            ("count".into(), 1u32.into()),
+            ("complete".into(), false.into()),
+            ("reason".into(), zbus::Str::from("limit").into()),
+        ]),
+        ("grep", false) => SignalFields::from([(
+            "error".into(),
+            zbus::Str::from("use a limit from 1 to 100").into(),
+        )]),
+        _ => panic!("unexpected tool result: {tool}, success={success}"),
+    };
+    assert_eq!(*fields, expected);
 }
 
 #[test]
@@ -999,8 +1076,8 @@ fn read_only_grant_lasts_one_turn_and_replays_the_answer() {
         let mut done = chat.receive_signal("RunCompleted").await.unwrap();
         let run: String = chat
             .call(
-                "AskWithReadOnlyWorkspace",
-                &("Read notes.txt", false, Fd::from(&dir), 1u32),
+                "AskWithWorkspace",
+                &workspace_args("Read notes.txt", &dir, "read", 1),
             )
             .await
             .unwrap();

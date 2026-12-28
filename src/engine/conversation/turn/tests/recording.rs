@@ -1,5 +1,6 @@
 //! Recording and cancellation barriers independent of transcript storage.
 
+use crate::core::conversation::ToolCallId;
 use crate::core::conversation::{AssistantPart, Message, ToolOutcome, ToolRequest};
 use crate::core::history::{HistoryEntry, HistoryRecord};
 use crate::engine::conversation::{
@@ -7,7 +8,7 @@ use crate::engine::conversation::{
 };
 use crate::engine::ports::history::{HistoryWriteError, Journal};
 use crate::engine::ports::provider::{Provider, ProviderError, ProviderReplyPart};
-use crate::engine::ports::tools::ToolExecutor;
+use crate::engine::ports::tools::{ToolExecution, ToolExecutor, ToolSummary};
 use crate::engine::runs::{RunCoordinator, RunEvent, RunEventKind, RunId, RunOutcome, SessionId};
 use crate::tests::history::{admitted, connect_to, finished, input};
 use std::sync::{
@@ -73,9 +74,9 @@ fn counting_turn() -> (TurnInput, Calls) {
 }
 
 impl ToolExecutor for CountingTool {
-    fn execute(&mut self, _: &ToolRequest, _: &dyn Fn() -> bool) -> ToolOutcome {
+    fn execute(&mut self, _: &ToolRequest, _: &dyn Fn() -> bool) -> ToolExecution {
         self.0.record();
-        ToolOutcome::Succeeded("2".into())
+        ToolOutcome::Succeeded("2".into()).into()
     }
 }
 
@@ -442,7 +443,6 @@ async fn assert_tool_history_failure(
 
 #[tokio::test]
 async fn cancellation_after_authorization_reports_one_failed_completion_without_execution() {
-    use crate::core::conversation::ToolCallId;
     use crate::engine::ports::tools::AuthorizationError;
     struct CancelOnApproval(Arc<RunCoordinator>, Calls);
     #[async_trait::async_trait]
@@ -451,11 +451,11 @@ async fn cancellation_after_authorization_reports_one_failed_completion_without_
             assert!(self.0.request_cancel(RunId::new(9)).unwrap());
             Ok(())
         }
-        async fn completed(&mut self, _: ToolCallId, success: bool) {
-            assert!(!success);
+        async fn completed(&mut self, _: ToolCallId, summary: ToolSummary) {
+            assert!(matches!(summary, ToolSummary::Failed(_)));
             self.1.record();
         }
-        fn execute(&mut self, _: &ToolRequest, _: &dyn Fn() -> bool) -> ToolOutcome {
+        fn execute(&mut self, _: &ToolRequest, _: &dyn Fn() -> bool) -> ToolExecution {
             panic!("cancelled action ran")
         }
     }

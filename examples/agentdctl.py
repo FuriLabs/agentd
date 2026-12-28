@@ -7,11 +7,13 @@ Requires python3-dbus and python3-gi.
 import argparse
 import fcntl
 import getpass
+import itertools
 import os
 import shlex
 import shutil
 import sys
 import warnings
+from typing import NamedTuple
 
 import dbus
 from dbus.mainloop.glib import DBusGMainLoop
@@ -35,8 +37,13 @@ PROPS_IFACE = "org.freedesktop.DBus.Properties"
 KEY_SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK
 MAX_KEY_BYTES = 4096
 MAX_TRANSFER_BYTES = 8 * 1024 * 1024
-APPROVAL_TOOLS = frozenset({"write", "edit"})
 CONTEXT_SCOPES = frozenset({"turn", "session", "persistent"})
+
+
+class PendingApproval(NamedTuple):
+    run_id: str
+    call_id: int
+    number: int
 
 
 # Linux file-descriptor helpers
@@ -162,6 +169,8 @@ def trace_event(state, label, detail):
 
 def format_dbus_error(err):
     name = err.get_dbus_name() if hasattr(err, "get_dbus_name") else ""
+    if name == "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired":
+        return "Use /share on to share this chat's history and retained context, or /new to start fresh."
     msg = err.get_dbus_message() if hasattr(err, "get_dbus_message") else str(err)
     return f"{name}: {msg}" if name else msg
 
@@ -203,14 +212,17 @@ def attach_chat(bus, path, state):
         "run_id": None,
         "last_run_id": None,
         "pending_approval": None,
+        "workspace": None,
         "streamed": False,
     }
 
     chat["signals"] = [
         api.connect_to_signal("MessageDelta", lambda rid, txt: on_message_delta(state, chat, str(rid), str(txt))),
         api.connect_to_signal("MessageReceived", lambda rid, msg: on_message_received(state, chat, str(rid), str(msg))),
-        api.connect_to_signal("ToolRequested", lambda rid, cid, tool, args: on_tool_requested(state, chat, str(rid), int(cid), str(tool), args)),
-        api.connect_to_signal("ToolCompleted", lambda rid, cid, tool, ok: on_tool_completed(state, chat, str(rid), int(cid), str(tool), bool(ok))),
+        api.connect_to_signal("ToolRequested", lambda rid, cid, tool, args, timeout:
+                              on_tool_requested(state, chat, str(rid), int(cid), str(tool), args, int(timeout))),
+        api.connect_to_signal("ToolCompleted", lambda rid, cid, tool, ok, fields:
+                              on_tool_completed(state, chat, str(rid), int(cid), str(tool), bool(ok), fields)),
         api.connect_to_signal("RunCompleted", lambda rid: on_run_completed(state, chat, str(rid))),
         api.connect_to_signal("RunFailed", lambda rid, err: on_run_failed(state, chat, str(rid), str(err))),
         api.connect_to_signal("RunCancelled", lambda rid: on_run_cancelled(state, chat, str(rid))),
@@ -247,31 +259,54 @@ def on_message_received(state, chat, run_id, message):
         emit_line(state, message)
 
 
-def on_tool_requested(state, chat, run_id, call_id, tool, arguments):
+def on_tool_requested(state, chat, run_id, call_id, tool, arguments, timeout):
     if chat["run_id"] != run_id:
         return
     if chat["streamed"]:
         sys.stdout.write("\n")
         chat["streamed"] = False
 
-    lines = [f"[tool:{tool} #{call_id}] run={run_id}"]
+    trace_event(state, "ToolRequested", f"run={run_id} call={call_id}")
+    label = chat["id"][:8]
+    lines = [f"[{label} · {tool} #{call_id}]"]
     for key, value in arguments.items():
         lines.append(f"  {key}: {str(value)!r}")
 
-    if tool in APPROVAL_TOOLS:
-        chat["pending_approval"] = (run_id, call_id)
-        lines.append(f"  -> Reply /approve {call_id} or /deny {call_id} within 120 seconds.")
-
+    if timeout:
+        # Call IDs can repeat across chats. Never reuse a displayed decision number.
+        number = next(state["approval_numbers"])
+        chat["pending_approval"] = PendingApproval(run_id, call_id, number)
+        select = f"/select {label} first, then " if chat["id"] != state["current_chat_id"] else ""
+        lines.append(f"  workspace: {chat['workspace']!r}")
+        lines.append(f"  -> {select}/approve {number} or /deny {number} within {timeout} seconds.")
     emit_line(state, "\n".join(lines))
 
 
-def on_tool_completed(state, chat, run_id, call_id, tool, success):
+def describe_result(tool, fields, success):
+    if fields.get("uncertain"):
+        return "outcome unknown; check the workspace before retrying"
+    if not success:
+        return str(fields.get("error", "failed"))
+    if "count" not in fields:
+        return "ok"
+    count = int(fields["count"])
+    singular, plural = ("file", "files") if tool == "glob" else ("match", "matches")
+    unit = singular if count == 1 else plural
+    result = f"{count} {unit}"
+    if not fields.get("complete"):
+        reason = str(fields.get("reason", "unknown")).replace("_", " ")
+        result += f" · partial ({reason})"
+    return result
+
+
+def on_tool_completed(state, chat, run_id, call_id, tool, success, fields):
     if chat["run_id"] != run_id:
         return
-    if chat["pending_approval"] == (run_id, call_id):
+    pending = chat["pending_approval"]
+    if pending and pending.run_id == run_id and pending.call_id == call_id:
         chat["pending_approval"] = None
-    outcome = "ok" if success else "failed"
-    emit_line(state, f"[tool:{tool} #{call_id}] {outcome}")
+    outcome = describe_result(tool, fields, success)
+    emit_line(state, f"[{chat['id'][:8]} · {tool} #{call_id}] {outcome}")
 
 
 def finish_run(state, chat, run_id, footer=None):
@@ -282,6 +317,7 @@ def finish_run(state, chat, run_id, footer=None):
     if chat["run_id"] == run_id:
         chat["run_id"] = None
         chat["pending_approval"] = None
+        chat["workspace"] = None
     if footer:
         emit_line(state, footer)
     else:
@@ -464,6 +500,8 @@ def cmd_open(state, args):
     chat_id, directory = split_first_arg(args)
     if not chat_id:
         raise ValueError("Usage: /open ID [DIR]")
+    if directory.startswith(("'", '"')):
+        directory = parse_single_path(directory, "/open ID [DIR]")
     chat = create_or_open_chat(state, chat_id=chat_id, directory=directory or None)
     emit_line(state, f"Opened chat {chat['id']} at {chat['path']}.")
 
@@ -479,7 +517,9 @@ def cmd_chats(state, args):
         chat = by_path.get(path)
         marker = "*" if chat and chat["id"] == state["current_chat_id"] else " "
         cid = chat["id"] if chat else "(unattached)"
-        lines.append(f"  {marker} {cid}  {path}")
+        pending = chat and chat["pending_approval"]
+        status = f" · awaiting approval {pending.number}" if pending else ""
+        lines.append(f"  {marker} {cid}  {path}{status}")
     emit_line(state, "\n".join(lines))
 
 
@@ -540,7 +580,7 @@ def cmd_context(state, args):
     if scope not in CONTEXT_SCOPES or not label or not text:
         raise ValueError("Usage: /context turn|session|persistent LABEL TEXT")
     chat["next_context"].append((scope, label, text))
-    emit_line(state, f"Queued context ({scope}) '{label}' for next Ask().")
+    emit_line(state, f"Queued context ({scope}) '{label}' for the next chat or workspace turn.")
 
 
 def cmd_compact(state, args):
@@ -580,46 +620,48 @@ def cmd_steps(state, args):
     emit_line(state, f"Workspace steps: {chat['steps']}")
 
 
-def start_workspace_ask(state, args, writable):
+def start_workspace_ask(state, args, access):
     chat = require_chat(state)
     directory, prompt = split_first_arg(args)
     if not directory or not prompt:
-        cmd = "/write" if writable else "/read"
-        raise ValueError(f"Usage: {cmd} DIR PROMPT")
+        raise ValueError(f"Usage: /{access} DIR PROMPT")
     fd = open_directory_fd(directory)
     try:
-        method = chat["api"].AskWithWriteWorkspace if writable else chat["api"].AskWithReadOnlyWorkspace
-        run_id = str(method(prompt, dbus.Boolean(chat["share_history"]),
-                            dbus.types.UnixFd(fd), dbus.UInt32(chat["steps"])))
+        context = dbus.Array(chat["next_context"], signature="(sss)")
+        run_id = str(chat["api"].AskWithWorkspace(
+            prompt, dbus.Boolean(chat["share_history"]), context, dbus.types.UnixFd(fd),
+            access, dbus.UInt32(chat["steps"])))
     finally:
         os.close(fd)
+    chat["next_context"].clear()
+    chat["workspace"] = directory
     chat["run_id"] = run_id
     chat["streamed"] = False
-    trace_event(state, "WorkspaceAsk", f"writable={writable} dir={directory} run={run_id}")
+    trace_event(state, "WorkspaceAsk", f"access={access} run={run_id}")
     show_prompt(state)
 
 
 def cmd_read(state, args):
-    start_workspace_ask(state, args, writable=False)
+    start_workspace_ask(state, args, "read")
 
 
 def cmd_write(state, args):
-    start_workspace_ask(state, args, writable=True)
+    start_workspace_ask(state, args, "write")
 
 
 def decide_tool(state, args, approve):
     chat = require_chat(state)
     run_id = chat["run_id"]
-    if not args.isascii() or not args.isdecimal() or not 0 < int(args) < 2**64:
-        raise ValueError("Enter the displayed tool call ID.")
-    call_id = int(args)
-    if chat["pending_approval"] != (run_id, call_id):
-        raise ValueError("No matching tool request awaiting approval.")
-    accepted = bool(chat["api"].RespondToTool(run_id, dbus.UInt64(call_id), dbus.Boolean(approve)))
-    if chat["pending_approval"] == (run_id, call_id):
+    if not args.isascii() or not args.isdecimal() or int(args) < 1:
+        raise ValueError("Enter the displayed approval number.")
+    pending = chat["pending_approval"]
+    if not pending or pending.run_id != run_id or pending.number != int(args):
+        raise ValueError("No matching approval in this chat. Check /chats.")
+    accepted = bool(chat["api"].RespondToTool(run_id, dbus.UInt64(pending.call_id), dbus.Boolean(approve)))
+    if chat["pending_approval"] == pending:
         chat["pending_approval"] = None
     verb = "Approved" if approve else "Denied"
-    emit_line(state, f"{verb} tool request." if accepted else "RespondToTool returned false (no pending request).")
+    emit_line(state, f"{verb} tool request." if accepted else "This approval is no longer pending.")
 
 
 def cmd_approve(state, args):
@@ -670,7 +712,7 @@ def send_plain_ask(state, prompt):
 # (group, command, usage, description, allowed_while_busy, handler)
 COMMAND_TABLE = [
     ("Daemon & Tools", "/info", "/info", "Daemon version and limits", True, cmd_info),
-    ("Daemon & Tools", "/tools", "/tools", "List workspace tools (read/list/write/edit)", True, cmd_tools),
+    ("Daemon & Tools", "/tools", "/tools", "List available workspace tools and descriptions", True, cmd_tools),
     ("Daemon & Tools", "/trace", "/trace on|off", "Log live D-Bus signals and property changes", True, cmd_trace),
     ("Daemon & Tools", "/help", "/help", "Show this command reference", True, cmd_help),
     ("Daemon & Tools", "/quit", "/quit", "Cancel active runs, close chats, and exit", True, cmd_quit),
@@ -729,7 +771,7 @@ def handle_line(state, line):
             allowed_while_busy, handler = entry
             if busy and not allowed_while_busy:
                 raise ValueError("Current chat has an active run. Use /approve, /deny, /amend, /cancel, or /status.")
-            handler(state, args)
+            handler(state, args.lstrip())
         else:
             if busy:
                 raise ValueError("Current chat has an active run. Use /amend TEXT or /cancel.")
@@ -782,6 +824,7 @@ def main():
         "bus": bus,
         "daemon": connect_daemon(bus),
         "accounts": [],
+        "approval_numbers": itertools.count(1),
         "chats": {},
         "current_chat_id": None,
         "trace": args.trace,

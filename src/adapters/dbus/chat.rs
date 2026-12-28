@@ -1,6 +1,6 @@
 use super::{
     Agent, AgentError, ChatClient, Connect, Credentials, ProviderAccount,
-    run::{Operation, RunPhase},
+    run::{RunOperation, RunPhase},
 };
 use crate::adapters::{
     execution::{WorkspaceAccess, files::Workspace},
@@ -57,33 +57,20 @@ impl ChatState {
 }
 
 impl Chat {
-    fn ask_in_workspace(
-        &self,
-        prompt: String,
-        share_history: bool,
-        grant: (OwnedFd, WorkspaceAccess, u32),
-        header: &Header<'_>,
-        emitter: SignalEmitter<'_>,
-    ) -> fdo::Result<String> {
-        drop(self.owner_state(header)?);
-        let (directory, access, limit) = grant;
-        if !(1..=crate::configs::runs::MAX_TOOL_CALLS).contains(&limit) {
-            return Err(fdo::Error::InvalidArgs(
-                "max_tool_calls must be 1 to 10".into(),
-            ));
-        }
-        let workspace =
-            Workspace::new(directory.into(), access).map_err(AgentError::InvalidWorkspace)?;
-        self.submit_run(
-            header,
-            emitter,
-            Operation::Ask {
-                prompt,
-                share_history,
-                fields: Vec::new(),
-                workspace: Some((workspace, limit)),
-            },
-        )
+    fn context_fields(context: Vec<(String, String, String)>) -> fdo::Result<Vec<ContextField>> {
+        context
+            .into_iter()
+            .map(|(scope, label, text)| {
+                let lifetime = match scope.as_str() {
+                    "turn" => ContextLifetime::Turn,
+                    "session" => ContextLifetime::Session,
+                    "persistent" => ContextLifetime::Persistent,
+                    _ => return Err(AgentError::InvalidContext.into()),
+                };
+                ContextField::try_new(lifetime, label, text)
+                    .map_err(|_| AgentError::InvalidContext.into())
+            })
+            .collect()
     }
 
     pub(super) fn new(
@@ -222,23 +209,11 @@ impl Chat {
         #[zbus(header)] header: Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<String> {
-        let mut fields = Vec::with_capacity(context.len());
-        for (scope, label, text) in context {
-            let lifetime = match scope.as_str() {
-                "turn" => ContextLifetime::Turn,
-                "session" => ContextLifetime::Session,
-                "persistent" => ContextLifetime::Persistent,
-                _ => return Err(AgentError::InvalidContext.into()),
-            };
-            fields.push(
-                ContextField::try_new(lifetime, label, text)
-                    .map_err(|_| AgentError::InvalidContext)?,
-            );
-        }
+        let fields = Self::context_fields(context)?;
         self.submit_run(
             &header,
             emitter,
-            Operation::Ask {
+            RunOperation::Ask {
                 prompt,
                 share_history,
                 fields,
@@ -247,41 +222,50 @@ impl Chat {
         )
     }
 
+    /// Grant one directory for this turn. Access must be "read" or "write".
     #[zbus(out_args("run_id"))]
-    fn ask_with_read_only_workspace(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "D-Bus wire signature and injected headers"
+    )]
+    fn ask_with_workspace(
         &self,
         prompt: String,
         share_history: bool,
+        context: Vec<(String, String, String)>,
         directory: OwnedFd,
+        access: &str,
         max_tool_calls: u32,
         #[zbus(header)] header: Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<String> {
-        self.ask_in_workspace(
-            prompt,
-            share_history,
-            (directory, WorkspaceAccess::ReadOnly, max_tool_calls),
+        drop(self.owner_state(&header)?);
+        let access = match access {
+            "read" => WorkspaceAccess::ReadOnly,
+            "write" => WorkspaceAccess::ReadWrite,
+            _ => {
+                return Err(fdo::Error::InvalidArgs(
+                    "access must be read or write".into(),
+                ));
+            }
+        };
+        if !(1..=crate::configs::runs::MAX_TOOL_CALLS).contains(&max_tool_calls) {
+            return Err(fdo::Error::InvalidArgs(
+                "max_tool_calls must be 1 to 10".into(),
+            ));
+        }
+        let fields = Self::context_fields(context)?;
+        let workspace =
+            Workspace::new(directory.into(), access).map_err(AgentError::InvalidWorkspace)?;
+        self.submit_run(
             &header,
             emitter,
-        )
-    }
-
-    #[zbus(out_args("run_id"))]
-    fn ask_with_write_workspace(
-        &self,
-        prompt: String,
-        share_history: bool,
-        directory: OwnedFd,
-        max_tool_calls: u32,
-        #[zbus(header)] header: Header<'_>,
-        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-    ) -> fdo::Result<String> {
-        self.ask_in_workspace(
-            prompt,
-            share_history,
-            (directory, WorkspaceAccess::ReadWrite, max_tool_calls),
-            &header,
-            emitter,
+            RunOperation::Ask {
+                prompt,
+                share_history,
+                fields,
+                workspace: Some((workspace, max_tool_calls)),
+            },
         )
     }
 
@@ -313,7 +297,7 @@ impl Chat {
         if !share_history {
             return Err(AgentError::Conversation(ConversationError::SharingRequired).into());
         }
-        self.submit_run(&header, emitter, Operation::Compact)
+        self.submit_run(&header, emitter, RunOperation::Compact)
     }
 
     #[zbus(out_args("success"))]
@@ -513,6 +497,7 @@ impl Chat {
         call_id: u64,
         tool: &str,
         arguments: HashMap<String, OwnedVariant>,
+        approval_timeout_seconds: u64,
     ) -> zbus::Result<()>;
     #[zbus(signal)]
     pub(super) async fn tool_completed(
@@ -521,6 +506,7 @@ impl Chat {
         call_id: u64,
         tool: &str,
         success: bool,
+        summary: HashMap<String, OwnedVariant>,
     ) -> zbus::Result<()>;
     #[zbus(signal)]
     pub(super) async fn run_completed(

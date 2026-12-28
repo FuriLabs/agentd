@@ -16,10 +16,12 @@ fn call(workspace: &mut Workspace, name: &str, args: Value) -> ToolOutcome {
     let Value::Object(args) = args else {
         panic!("expected object")
     };
-    workspace.execute(
-        &ToolRequest::new(ToolCallId::new(1), name.into(), args),
-        &|| false,
-    )
+    workspace
+        .execute(
+            &ToolRequest::new(ToolCallId::new(1), name.into(), args),
+            &|| false,
+        )
+        .outcome
 }
 
 #[test]
@@ -41,7 +43,7 @@ fn grep_filters_before_reading_and_preserves_literal_matches() {
         .grep(&ValidatedSearch::for_grep(&args).unwrap(), &mut budget)
         .unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&output).unwrap(),
+        serde_json::from_str::<Value>(&output.json).unwrap(),
         json!({
             "matches":[{"path":"src/b.rs","line":2,"preview":".* .*"},{"path":"src/b.rs","line":3,"preview":"café .*"}],
             "complete":true
@@ -68,7 +70,7 @@ fn invalid_files_discard_hits_but_never_refund_scanned_bytes() {
         .grep(&ValidatedSearch::for_grep(&args).unwrap(), &mut budget)
         .unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&output).unwrap(),
+        serde_json::from_str::<Value>(&output.json).unwrap(),
         json!({"matches":[],"complete":false,"reason":"scan_bytes"})
     );
     assert_eq!(budget.remaining_scan_bytes, 0);
@@ -79,7 +81,7 @@ fn invalid_files_discard_hits_but_never_refund_scanned_bytes() {
         )
         .unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&output).unwrap(),
+        serde_json::from_str::<Value>(&output.json).unwrap(),
         json!({"matches":[{"path":"c","line":1,"preview":"hit"}],"complete":false,"reason":"skipped"})
     );
 }
@@ -114,7 +116,7 @@ fn glob_matches_relative_to_the_start_and_returns_readable_workspace_paths() {
             )
             .unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(&output).unwrap(),
+            serde_json::from_str::<Value>(&output.json).unwrap(),
             json!({"paths":paths,"complete":true})
         );
     }
@@ -152,7 +154,7 @@ fn glob_can_find_a_file_beyond_the_list_limit() {
         )
         .unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&output).unwrap(),
+        serde_json::from_str::<Value>(&output.json).unwrap(),
         json!({"paths":["item-109"],"complete":true})
     );
 }
@@ -178,7 +180,7 @@ fn glob_stops_without_exposing_an_unsorted_directory_prefix() {
         )
         .unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&output).unwrap(),
+        serde_json::from_str::<Value>(&output.json).unwrap(),
         json!({"paths":[],"complete":false,"reason":"entries"})
     );
     let output = workspace
@@ -193,7 +195,7 @@ fn glob_stops_without_exposing_an_unsorted_directory_prefix() {
         )
         .unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&output).unwrap(),
+        serde_json::from_str::<Value>(&output.json).unwrap(),
         json!({"paths":["a"],"complete":false,"reason":"limit"})
     );
 }

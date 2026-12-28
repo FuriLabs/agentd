@@ -1,6 +1,6 @@
 //! Literal line search over already-open regular files.
-use super::search::SearchResults;
 use super::search::ValidatedSearch;
+use super::search::{SearchReport, SearchResults};
 use super::traversal::{SearchBudget, SearchStopReason};
 use super::{Workspace, WorkspaceError, glob};
 use crate::configs::search::{MAX_LINE_BYTES, MAX_PREVIEW_BYTES};
@@ -18,7 +18,7 @@ impl Workspace {
         &self,
         search: &ValidatedSearch<'_>,
         budget: &mut SearchBudget<'_>,
-    ) -> Result<String, WorkspaceError> {
+    ) -> Result<SearchReport, WorkspaceError> {
         let include = search.include.map(glob::compile_glob_pattern).transpose()?;
         let mut results = SearchResults::<GrepMatch>::new(search.limit);
         let mut scanner = LineScanner::default();

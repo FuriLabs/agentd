@@ -9,8 +9,7 @@ use std::fs::File;
 use std::path::Path;
 use std::time::Instant;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SearchStopReason {
     ScanBytes,
     ResultBytes,
@@ -20,6 +19,21 @@ pub(super) enum SearchStopReason {
     Timeout,
     Skipped,
     Cancelled,
+}
+
+impl SearchStopReason {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ScanBytes => "scan_bytes",
+            Self::ResultBytes => "result_bytes",
+            Self::Limit => "limit",
+            Self::Entries => "entries",
+            Self::Depth => "depth",
+            Self::Timeout => "timeout",
+            Self::Skipped => "skipped",
+            Self::Cancelled => "cancelled",
+        }
+    }
 }
 
 pub(super) struct SearchBudget<'a> {
