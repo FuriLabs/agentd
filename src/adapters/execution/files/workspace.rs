@@ -3,7 +3,7 @@ use super::search::SearchReport;
 use super::search::ValidatedSearch;
 use crate::adapters::execution::WorkspaceAccess;
 use crate::core::conversation::{ToolOutcome, ToolRequest};
-use crate::core::tools::{FileOperation, Tool};
+use crate::core::tools::{FileOperation, Tool, ToolOperation};
 use crate::engine::ports::tools::{ToolExecution, ToolExecutor, ToolSummary};
 use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
 use std::fs::File;
@@ -55,10 +55,10 @@ impl Workspace {
             .iter()
             .find(|tool| tool.name() == request.name())
             .ok_or(WorkspaceError::Unavailable)?;
-        let text = match tool
-            .parse_arguments(request.arguments())
-            .ok_or(WorkspaceError::Arguments)?
-        {
+        let Some(ToolOperation::File(operation)) = tool.parse_arguments(request.arguments()) else {
+            return Err(WorkspaceError::Arguments);
+        };
+        let text = match operation {
             FileOperation::Read {
                 path,
                 offset,

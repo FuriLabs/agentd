@@ -297,18 +297,9 @@ impl Chat {
         };
         let state = Arc::clone(&self.state);
         let tools = grant.and_then(|grant| {
-            let super::chat::RunToolGrant {
-                workspace,
-                limit,
-                sandbox: _,
-                roots: _,
-            } = grant;
-            let workspace = workspace?;
+            let limit = grant.limit;
             ToolGrant::new(
-                Box::new(ChatToolExecutor {
-                    workspace,
-                    events: events.clone(),
-                }),
+                Box::new(ChatToolExecutor::new(grant, events.clone())),
                 limit,
             )
         });

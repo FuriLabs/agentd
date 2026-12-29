@@ -865,7 +865,10 @@ fn tool_catalog_matches_the_workspace_search_schemas() {
         .unwrap();
         let rows: Vec<(String, String)> = tools.call("ListTools", &()).await.unwrap();
         let names: Vec<_> = rows.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["read", "list", "glob", "grep", "write", "edit"]);
+        assert_eq!(
+            names,
+            ["read", "list", "glob", "grep", "write", "edit", "which"]
+        );
         for tool in [Tool::Glob, Tool::Grep] {
             assert!(rows.iter().any(
                 |(name, description)| name == tool.name() && description == tool.description()
@@ -973,6 +976,74 @@ fn read_failures_do_not_expose_os_diagnostics_in_completion_signals() {
         );
         assert_eq!(Client::answer(&chat, &run, &mut done).await, "Unavailable.");
         server.join().unwrap();
+    });
+}
+
+#[test]
+#[ignore = "requires Bubblewrap and systemd user scopes"]
+fn discovery_is_private_and_costs_one_step() {
+    // Build before the mock provider starts its response deadline.
+    crate::adapters::execution::sandbox::discovery::fixture::probe_path();
+    with_agent(async |client| {
+        client.open(None).await;
+        let (port, server) = chat_server::serve_tool_turn(
+            "/chat",
+            [
+                tool_proposal("which", json!({"programs":["true","absent-1234"]})),
+                json!({"choices":[{"message":{"role":"assistant","content":"Found one."}}]}),
+            ],
+        );
+        let chat = client.chat_with_provider(port).await;
+        let mut requested = chat.receive_signal("ToolRequested").await.unwrap();
+        let mut completed = chat.receive_signal("ToolCompleted").await.unwrap();
+        let mut done = chat.receive_signal("RunCompleted").await.unwrap();
+        let options = std::collections::HashMap::from([("sandbox", zbus::Variant::from(true))]);
+        let run: String = chat
+            .call(
+                "AskWithTools",
+                &(
+                    "find",
+                    false,
+                    Vec::<(&str, &str, &str)>::new(),
+                    1u32,
+                    options,
+                ),
+            )
+            .await
+            .unwrap();
+        let event = requested.next().await.unwrap();
+        assert_eq!(
+            event.header().destination().unwrap().as_str(),
+            chat.connection().unique_name().unwrap().as_str()
+        );
+        let (id, call, name, mut args, timeout) =
+            event.body().deserialize::<ToolRequestSignal>().unwrap();
+        assert_eq!(timeout, 0);
+        assert_eq!(id, run);
+        assert_eq!(
+            Vec::<String>::try_from(args.remove("programs").unwrap()).unwrap(),
+            ["true", "absent-1234"]
+        );
+        let summary = completed.next().await.unwrap();
+        assert_eq!(summary.header().destination(), event.header().destination());
+        let (rid, cid, tool, ok, fields) = summary
+            .body()
+            .deserialize::<ToolCompletionSignal>()
+            .unwrap();
+        assert_eq!((rid, cid, tool, ok), (id, call, name, true));
+        assert_eq!(
+            fields,
+            SignalFields::from([
+                ("count".into(), 1u32.into()),
+                ("requested".into(), 2u32.into()),
+                ("complete".into(), true.into())
+            ])
+        );
+        assert_eq!(Client::answer(&chat, &run, &mut done).await, "Found one.");
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 1);
+        assert!(requests[1].get("tools").is_none());
+        assert!(requests[1].to_string().contains("/usr/bin/true"));
     });
 }
 

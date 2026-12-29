@@ -95,10 +95,7 @@ fn search(names: &[String], roots: &[PathBuf], workspace: bool) -> Vec<u8> {
                     if matches!(
                         e.kind(),
                         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    ()
-                }
+                    ) => {}
                 Err(e) => {
                     return vec![
                         if e.kind() == io::ErrorKind::PermissionDenied {

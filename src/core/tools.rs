@@ -75,22 +75,43 @@ pub enum Tool {
     Shell,
 }
 
-impl Tool {
-    pub(crate) const READ_ONLY: &'static [Self] = &[Self::Read, Self::List, Self::Glob, Self::Grep];
-    pub(crate) const READ_WRITE: &'static [Self] = &[
-        Self::Read,
-        Self::List,
-        Self::Glob,
-        Self::Grep,
-        Self::Write,
-        Self::Edit,
-    ];
+pub(crate) enum ToolOperation<'a> {
+    File(FileOperation<'a>),
+    Discovery(DiscoveryArguments<'a>),
+}
 
-    pub(crate) fn parse_arguments(self, args: &Map<String, Value>) -> Option<FileOperation<'_>> {
+pub(crate) struct DiscoveryArguments<'a> {
+    programs: &'a [Value],
+}
+
+impl<'a> DiscoveryArguments<'a> {
+    fn parse(args: &'a Map<String, Value>) -> Option<Self> {
+        let programs = args.get("programs")?.as_array()?;
+        if args.len() != 1 || programs.len() > agentd_probe::MAX_PROGRAMS {
+            return None;
+        }
+        for program in programs {
+            let name = program.as_str()?;
+            if name.len() > agentd_probe::MAX_PROGRAM_NAME_BYTES || name.contains('\0') {
+                return None;
+            }
+        }
+        Some(Self { programs })
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = &'a str> {
+        self.programs
+            .iter()
+            .map(|value| value.as_str().expect("validated program string"))
+    }
+}
+
+impl<'a> FileOperation<'a> {
+    fn parse(tool: Tool, args: &'a Map<String, Value>) -> Option<Self> {
         // Keep value errors recoverable as tool results.
-        match self {
-            Self::Glob => return SearchArguments::parse(self, args).map(FileOperation::Glob),
-            Self::Grep => return SearchArguments::parse(self, args).map(FileOperation::Grep),
+        match tool {
+            Tool::Glob => return SearchArguments::parse(tool, args).map(FileOperation::Glob),
+            Tool::Grep => return SearchArguments::parse(tool, args).map(FileOperation::Grep),
             _ => {}
         }
         let text = |key: &str| args.get(key)?.as_str().filter(|s| !s.contains('\0'));
@@ -107,13 +128,13 @@ impl Tool {
         {
             return None;
         }
-        if matches!(self, Self::Write | Self::Edit)
+        if matches!(tool, Tool::Write | Tool::Edit)
             && (path.file_name().is_none() || raw_path.ends_with('/') || raw_path.ends_with("/."))
         {
             return None;
         }
-        match self {
-            Self::Read => {
+        match tool {
+            Tool::Read => {
                 if !args
                     .keys()
                     .all(|k| matches!(k.as_str(), "path" | "offset" | "limit"))
@@ -126,12 +147,12 @@ impl Tool {
                     limit: number("limit", DEFAULT_LINES).filter(|n| *n <= MAX_LINES)?,
                 })
             }
-            Self::List if args.len() == 1 => Some(FileOperation::List { path }),
-            Self::Write if args.len() == 2 => {
+            Tool::List if args.len() == 1 => Some(FileOperation::List { path }),
+            Tool::Write if args.len() == 2 => {
                 let content = text("content")?;
                 (content.len() <= MAX_WRITE_BYTES).then_some(FileOperation::Write { path, content })
             }
-            Self::Edit if args.len() == 3 => {
+            Tool::Edit if args.len() == 3 => {
                 let old = text("old")?;
                 let new = text("new")?;
                 (!old.is_empty()
@@ -141,6 +162,28 @@ impl Tool {
                     .then_some(FileOperation::Edit { path, old, new })
             }
             _ => None,
+        }
+    }
+}
+
+impl Tool {
+    pub(crate) const READ_ONLY: &'static [Self] = &[Self::Read, Self::List, Self::Glob, Self::Grep];
+    pub(crate) const READ_WRITE: &'static [Self] = &[
+        Self::Read,
+        Self::List,
+        Self::Glob,
+        Self::Grep,
+        Self::Write,
+        Self::Edit,
+    ];
+
+    pub(crate) fn parse_arguments(self, args: &Map<String, Value>) -> Option<ToolOperation<'_>> {
+        match self {
+            Self::Which => DiscoveryArguments::parse(args).map(ToolOperation::Discovery),
+            Self::Glob | Self::Grep | Self::Read | Self::Write | Self::List | Self::Edit => {
+                FileOperation::parse(self, args).map(ToolOperation::File)
+            }
+            Self::Patch | Self::Question | Self::Skill | Self::Shell => None,
         }
     }
 
@@ -164,7 +207,9 @@ impl Tool {
             Self::Patch => "Apply approved changes to one file.",
             Self::Question => "Ask the user a question.",
             Self::Skill => "Load skill instructions.",
-            Self::Which => "Find sandbox executables.",
+            Self::Which => {
+                "Find up to eight distinct executable basenames in granted inventories. Null means missing. A match does not authorize execution."
+            }
             Self::Shell => "Run a sandbox command.",
         }
     }

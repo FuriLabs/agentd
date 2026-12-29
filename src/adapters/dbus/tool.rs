@@ -1,12 +1,13 @@
+use super::chat::RunToolGrant;
 use super::{
     chat::Chat,
     run::{RunActivity, RunEvent},
 };
-use crate::adapters::execution::files::Workspace;
+use crate::adapters::execution::sandbox::discovery::ExecutableDiscovery;
 use crate::configs::dbus::APPROVAL_TIMEOUT;
 use crate::core::{
     conversation::{ToolCallId, ToolOutcome, ToolRequest},
-    tools::Tool,
+    tools::{Tool, ToolOperation},
 };
 use crate::engine::ports::tools::{AuthorizationError, ToolExecution, ToolExecutor, ToolSummary};
 use crate::engine::runs::RunId;
@@ -23,14 +24,16 @@ impl Tools {
     fn list_tools(&self) -> Vec<(&'static str, &'static str)> {
         Tool::READ_WRITE
             .iter()
+            .chain([&Tool::Which])
             .map(|tool| (tool.name(), tool.description()))
             .collect()
     }
 }
 
 pub(super) struct ChatToolExecutor {
-    pub(super) workspace: Workspace,
-    pub(super) events: mpsc::Sender<RunEvent>,
+    grant: RunToolGrant,
+    tools: Vec<Tool>,
+    events: mpsc::Sender<RunEvent>,
 }
 
 pub(super) enum ApprovalDecision {
@@ -83,7 +86,15 @@ impl ToolAnnouncement {
     ) -> Result<HashMap<String, OwnedVariant>, AuthorizationError> {
         let mut arguments = HashMap::with_capacity(request.arguments().len());
         for (key, value) in request.arguments() {
-            let argument = if let Some(text) = value.as_str() {
+            let argument = if let Some(values) = value.as_array() {
+                let names = values
+                    .iter()
+                    .map(serde_json::Value::as_str)
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(AuthorizationError::InvalidArgument)?;
+                OwnedVariant::try_from(zbus::Variant::from(names))
+                    .map_err(|_| AuthorizationError::InvalidArgument)?
+            } else if let Some(text) = value.as_str() {
                 OwnedVariant::from(zbus::Str::from(text.to_owned()))
             } else if let Some(unsigned) = value.as_u64() {
                 OwnedVariant::from(unsigned)
@@ -151,7 +162,38 @@ impl Chat {
     }
 }
 
+impl RunToolGrant {
+    fn enabled_tools(&self) -> Vec<Tool> {
+        let mut tools = self
+            .workspace
+            .as_ref()
+            .map(|w| w.tools().to_vec())
+            .unwrap_or_default();
+        if self.sandbox_enabled || !self.workspace_roots.is_empty() {
+            tools.push(Tool::Which);
+        }
+        tools
+    }
+
+    fn discovery(&self) -> ExecutableDiscovery<'_> {
+        ExecutableDiscovery {
+            workspace: self.workspace.as_ref(),
+            sandbox_enabled: self.sandbox_enabled,
+            workspace_roots: &self.workspace_roots,
+        }
+    }
+}
+
 impl ChatToolExecutor {
+    pub(super) fn new(grant: RunToolGrant, events: mpsc::Sender<RunEvent>) -> Self {
+        let tools = grant.enabled_tools();
+        Self {
+            grant,
+            tools,
+            events,
+        }
+    }
+
     async fn notify_request(
         &self,
         request: &ToolRequest,
@@ -211,7 +253,7 @@ impl ChatToolExecutor {
 #[async_trait::async_trait]
 impl ToolExecutor for ChatToolExecutor {
     fn tools(&self) -> &[Tool] {
-        self.workspace.tools()
+        &self.tools
     }
 
     async fn authorize(&mut self, request: &ToolRequest) -> Result<(), AuthorizationError> {
@@ -220,11 +262,11 @@ impl ToolExecutor for ChatToolExecutor {
             .iter()
             .find(|tool| tool.name() == request.name())
         {
-            Some(Tool::Read | Tool::List | Tool::Glob | Tool::Grep) => {
+            Some(Tool::Read | Tool::List | Tool::Glob | Tool::Grep | Tool::Which) => {
                 self.notify_request(request, None).await.map(|_| ())
             }
             Some(tool @ (Tool::Write | Tool::Edit)) => self.request_approval(*tool, request).await,
-            Some(Tool::Patch | Tool::Question | Tool::Skill | Tool::Which | Tool::Shell) | None => {
+            Some(Tool::Patch | Tool::Question | Tool::Skill | Tool::Shell) | None => {
                 Err(AuthorizationError::Unavailable)
             }
         }
@@ -236,7 +278,19 @@ impl ToolExecutor for ChatToolExecutor {
     }
 
     fn execute(&mut self, request: &ToolRequest, cancelled: &dyn Fn() -> bool) -> ToolExecution {
-        self.workspace.execute(request, cancelled)
+        if request.name() == Tool::Which.name() && self.tools.contains(&Tool::Which) {
+            let Some(ToolOperation::Discovery(args)) =
+                Tool::Which.parse_arguments(request.arguments())
+            else {
+                return ToolExecution::client_failure("invalid discovery arguments");
+            };
+            let names = args.names().map(str::to_owned).collect::<Vec<_>>();
+            return self.grant.discovery().which(&names, cancelled);
+        }
+        match self.grant.workspace.as_mut() {
+            Some(workspace) => workspace.execute(request, cancelled),
+            None => ToolOutcome::Failed("tool unavailable".into()).into(),
+        }
     }
 }
 
@@ -245,6 +299,26 @@ impl Chat {
         summary: ToolSummary,
     ) -> (bool, HashMap<String, OwnedVariant>) {
         match summary {
+            ToolSummary::Discovery {
+                requested,
+                count,
+                success,
+                errors,
+            } => {
+                let mut fields = HashMap::from([
+                    ("requested".into(), requested.into()),
+                    ("count".into(), count.into()),
+                    ("complete".into(), errors.is_empty().into()),
+                ]);
+                if !errors.is_empty() {
+                    fields.insert(
+                        "errors".into(),
+                        OwnedVariant::try_from(zbus::Variant::from(errors))
+                            .expect("static inventory strings"),
+                    );
+                }
+                (success, fields)
+            }
             ToolSummary::Succeeded => (true, HashMap::new()),
             ToolSummary::Search { count, reason } => {
                 let mut fields = HashMap::from([

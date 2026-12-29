@@ -93,13 +93,7 @@ fn ollama_encodes_each_tool_result_next_to_its_request() {
 
 #[test]
 fn planned_tools_cannot_be_advertised_even_by_a_misconfigured_grant() {
-    for tool in [
-        Tool::Patch,
-        Tool::Question,
-        Tool::Skill,
-        Tool::Which,
-        Tool::Shell,
-    ] {
+    for tool in [Tool::Patch, Tool::Question, Tool::Skill, Tool::Shell] {
         for protocol in [ProviderProtocol::Ollama, ProviderProtocol::OpenAiCompatible] {
             assert!(
                 matches!(
@@ -110,6 +104,18 @@ fn planned_tools_cannot_be_advertised_even_by_a_misconfigured_grant() {
                 tool.name()
             );
         }
+    }
+}
+
+#[test]
+fn both_protocols_advertise_bounded_discovery() {
+    for protocol in [ProviderProtocol::Ollama, ProviderProtocol::OpenAiCompatible] {
+        let body = protocol
+            .chat_request("model", &[], &[Tool::Which], &Default::default())
+            .unwrap();
+        let schema = &body["tools"][0]["function"]["parameters"];
+        assert_eq!(schema["properties"]["programs"]["maxItems"], 8);
+        assert_eq!(schema["additionalProperties"], false);
     }
 }
 

@@ -518,66 +518,79 @@ impl Chat {
 pub(super) struct RunToolGrant {
     pub workspace: Option<Workspace>,
     pub limit: u32,
-    pub sandbox: bool,
-    pub roots: Vec<String>,
+    pub sandbox_enabled: bool,
+    pub workspace_roots: Vec<String>,
 }
 
 impl RunToolGrant {
     fn parse(mut options: HashMap<String, OwnedVariant>, limit: u32) -> fdo::Result<Self> {
-        let invalid = || fdo::Error::InvalidArgs("invalid workspace or discovery options".into());
-        let mut take = |key: &str, signature: &str| {
-            let value = options.remove(key);
-            if value
-                .as_ref()
-                .is_some_and(|v| v.value_signature().to_string() != signature)
-            {
-                return Err(invalid());
-            }
-            Ok(value)
-        };
-        let sandbox = take("sandbox", "b")?
-            .map(bool::try_from)
-            .transpose()
-            .map_err(|_| invalid())?
-            .unwrap_or(false);
-        let roots = take("workspace_roots", "as")?
-            .map(Vec::<String>::try_from)
-            .transpose()
-            .map_err(|_| invalid())?
-            .unwrap_or_default();
-        let access = take("access", "s")?
-            .map(String::try_from)
-            .transpose()
-            .map_err(|_| invalid())?;
-        let mut dirs = take("workspace", "ah")?
-            .map(Vec::<zbus::Fd>::try_from)
-            .transpose()
-            .map_err(|_| invalid())?
-            .unwrap_or_default();
-        if !options.is_empty() || !agentd_probe::are_valid_workspace_roots(&roots) || dirs.len() > 1
+        let workspace = Self::parse_workspace(&mut options)?;
+        let (sandbox_enabled, workspace_roots) = Self::parse_discovery(&mut options)?;
+        if !options.is_empty()
+            || (workspace.is_none() && (!sandbox_enabled || !workspace_roots.is_empty()))
         {
-            return Err(invalid());
+            return Err(Self::invalid_options());
         }
-        let workspace = match (dirs.pop(), access.as_deref()) {
-            (None, None) if sandbox && roots.is_empty() => None,
-            (Some(fd), Some(mode)) => {
-                let access = match mode {
-                    "read" => WorkspaceAccess::ReadOnly,
-                    "write" => WorkspaceAccess::ReadWrite,
-                    _ => return Err(invalid()),
-                };
-                Some(
-                    Workspace::new(fd.try_into().map_err(|_| invalid())?, access)
-                        .map_err(AgentError::InvalidWorkspace)?,
-                )
-            }
-            _ => return Err(invalid()),
-        };
         Ok(Self {
             workspace,
             limit,
-            sandbox,
-            roots,
+            sandbox_enabled,
+            workspace_roots,
         })
+    }
+
+    fn parse_workspace(
+        options: &mut HashMap<String, OwnedVariant>,
+    ) -> fdo::Result<Option<Workspace>> {
+        let access: Option<String> = Self::take_option(options, "access", "s")?;
+        let mut directories: Vec<zbus::Fd> =
+            Self::take_option(options, "workspace", "ah")?.unwrap_or_default();
+        let access = match (directories.len(), access.as_deref()) {
+            (0, None) => return Ok(None),
+            (1, Some("read")) => WorkspaceAccess::ReadOnly,
+            (1, Some("write")) => WorkspaceAccess::ReadWrite,
+            _ => return Err(Self::invalid_options()),
+        };
+        let directory = directories
+            .pop()
+            .expect("one directory")
+            .try_into()
+            .map_err(|_| Self::invalid_options())?;
+        Ok(Some(
+            Workspace::new(directory, access).map_err(AgentError::InvalidWorkspace)?,
+        ))
+    }
+
+    fn parse_discovery(
+        options: &mut HashMap<String, OwnedVariant>,
+    ) -> fdo::Result<(bool, Vec<String>)> {
+        let sandbox = Self::take_option(options, "sandbox", "b")?.unwrap_or(false);
+        let roots: Vec<String> =
+            Self::take_option(options, "workspace_roots", "as")?.unwrap_or_default();
+        if !agentd_probe::are_valid_workspace_roots(&roots) {
+            return Err(Self::invalid_options());
+        }
+        Ok((sandbox, roots))
+    }
+
+    fn take_option<T: TryFrom<OwnedVariant>>(
+        options: &mut HashMap<String, OwnedVariant>,
+        key: &str,
+        signature: &str,
+    ) -> fdo::Result<Option<T>> {
+        let Some(value) = options.remove(key) else {
+            return Ok(None);
+        };
+        // Empty arrays must still have the requested element type.
+        if value.value_signature().to_string() != signature {
+            return Err(Self::invalid_options());
+        }
+        T::try_from(value)
+            .map(Some)
+            .map_err(|_| Self::invalid_options())
+    }
+
+    fn invalid_options() -> fdo::Error {
+        fdo::Error::InvalidArgs("invalid workspace or discovery options".into())
     }
 }

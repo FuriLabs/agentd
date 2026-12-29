@@ -65,7 +65,11 @@ pub(crate) struct ProbeResponse<'a> {
 }
 
 impl<'a> ProbeResponse<'a> {
-    fn decode(bytes: &[u8], count: usize, inventories: &[InventoryKind<'a>]) -> Option<Self> {
+    pub(in crate::adapters::execution) fn decode(
+        bytes: &[u8],
+        count: usize,
+        inventories: &[InventoryKind<'a>],
+    ) -> Option<Self> {
         if count == 0 || bytes.len() != count * inventories.len() {
             return None;
         }

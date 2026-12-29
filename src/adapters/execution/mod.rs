@@ -1,5 +1,6 @@
 //! Bounded operations on caller-supplied resources.
 
+pub(crate) mod discovery;
 pub mod files;
 pub mod sandbox;
 

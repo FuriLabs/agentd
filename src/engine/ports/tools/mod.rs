@@ -14,6 +14,12 @@ pub struct ToolExecution {
 
 /// Owner-visible completion metadata, separate from file contents and diagnostics.
 pub enum ToolSummary {
+    Discovery {
+        requested: u32,
+        count: u32,
+        success: bool,
+        errors: std::collections::HashMap<&'static str, String>,
+    },
     Succeeded,
     Search {
         count: u32,

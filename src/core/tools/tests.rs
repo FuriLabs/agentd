@@ -41,3 +41,21 @@ fn malformed_search_calls_fail_at_decode() {
         json!({"path":".","pattern":"x","include":"*"})
     ));
 }
+
+#[test]
+fn discovery_rejects_malformed_arrays_but_leaves_spelling_errors_for_the_tool() {
+    for args in [
+        json!({}),
+        json!({"programs":"x"}),
+        json!({"programs":[1]}),
+        json!({"programs":["x"],"root":"."}),
+        json!({"programs":["x\0"]}),
+        json!({"programs":["x".repeat(65)]}),
+        json!({"programs":vec!["x";9]}),
+    ] {
+        assert!(!accepts(Tool::Which, args));
+    }
+    for names in [json!([]), json!(["a", "a"]), json!(["a/b"])] {
+        assert!(accepts(Tool::Which, json!({"programs":names})));
+    }
+}

@@ -5,29 +5,6 @@ pub const SANDBOX_SEARCH_ROOTS: [&str; 2] = ["/usr/local/bin", "/usr/bin"];
 pub const ACCESS_DENIED: u8 = 254;
 pub const UNAVAILABLE: u8 = 255;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validates_raw_components_and_unique_names() {
-        assert!(are_valid_workspace_roots(&[
-            ".hidden/bin".into(),
-            "界".repeat(53)
-        ]));
-        for root in ["", ".", "/bin", "bin/", "a//b", "a/../b", "a/.", "x\n"] {
-            assert!(!are_valid_workspace_roots(&[root.into()]));
-        }
-        assert!(!are_valid_workspace_roots(&["界".repeat(54)]));
-        assert!(are_valid_program_names(&["a+.-".into(), "_".repeat(64)]));
-        for name in ["", "-x", ".x", "a/b", "é", "x y"] {
-            assert!(!are_valid_program_names(&[name.into()]));
-        }
-        assert!(!are_valid_program_names(&["x".into(), "x".into()]));
-        assert!(!are_valid_program_names(&[]));
-    }
-}
-
 pub const MAX_PROGRAMS: usize = 8;
 /// Maximum number of ordered workspace roots.
 pub const MAX_WORKSPACE_ROOTS: usize = 8;
@@ -59,4 +36,27 @@ pub fn are_valid_program_names(names: &[String]) -> bool {
                     b.is_ascii_alphanumeric() || b == b'_' || (i > 0 && b".+-".contains(&b))
                 })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_raw_components_and_unique_names() {
+        assert!(are_valid_workspace_roots(&[
+            ".hidden/bin".into(),
+            "界".repeat(53)
+        ]));
+        for root in ["", ".", "/bin", "bin/", "a//b", "a/../b", "a/.", "x\n"] {
+            assert!(!are_valid_workspace_roots(&[root.into()]));
+        }
+        assert!(!are_valid_workspace_roots(&["界".repeat(54)]));
+        assert!(are_valid_program_names(&["a+.-".into(), "_".repeat(64)]));
+        for name in ["", "-x", ".x", "a/b", "é", "x y"] {
+            assert!(!are_valid_program_names(&[name.into()]));
+        }
+        assert!(!are_valid_program_names(&["x".into(), "x".into()]));
+        assert!(!are_valid_program_names(&[]));
+    }
 }
