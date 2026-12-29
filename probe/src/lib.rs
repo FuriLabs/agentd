@@ -1,5 +1,10 @@
 //! Input limits shared by the daemon and its sandbox probe.
 
+pub const SANDBOX_SEARCH_ROOTS: [&str; 2] = ["/usr/local/bin", "/usr/bin"];
+// One byte per name in request order, sandbox first. Zero means miss.
+pub const ACCESS_DENIED: u8 = 254;
+pub const UNAVAILABLE: u8 = 255;
+
 #[cfg(test)]
 mod tests {
     use super::*;
