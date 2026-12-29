@@ -985,7 +985,8 @@ fn discovery_is_private_and_costs_one_step() {
     // Build before the mock provider starts its response deadline.
     crate::adapters::execution::sandbox::discovery::fixture::probe_path();
     with_agent(async |client| {
-        client.open(None).await;
+        let storage = TestWorkspace::new();
+        client.open(Some(&storage)).await;
         let (port, server) = chat_server::serve_tool_turn(
             "/chat",
             [
@@ -1044,6 +1045,24 @@ fn discovery_is_private_and_costs_one_step() {
         assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 1);
         assert!(requests[1].get("tools").is_none());
         assert!(requests[1].to_string().contains("/usr/bin/true"));
+        let snapshot = client.export_file().await.unwrap();
+        assert!(
+            String::from_utf8(client.export().await.unwrap())
+                .unwrap()
+                .contains("/usr/bin/true")
+        );
+        client.close().await;
+        for saved in [Some(&storage), None] {
+            client.open(saved).await;
+            if saved.is_none() {
+                assert!(client.import(&snapshot).await.unwrap());
+            }
+            client.assert_consent_required().await;
+            let replay = client.draft(true, &[]).await;
+            assert!(replay.contains("Found one."));
+            assert!(!replay.contains("absent-1234") && !replay.contains("/usr/bin/true"));
+            client.close().await;
+        }
     });
 }
 

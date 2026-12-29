@@ -270,6 +270,8 @@ def on_tool_requested(state, chat, run_id, call_id, tool, arguments, timeout):
     label = chat["id"][:8]
     lines = [f"[{label} · {tool} #{call_id}]"]
     for key, value in arguments.items():
+        if key == "programs":
+            value = ", ".join(value)
         lines.append(f"  {key}: {str(value)!r}")
 
     if timeout:
@@ -285,6 +287,12 @@ def on_tool_requested(state, chat, run_id, call_id, tool, arguments, timeout):
 def describe_result(tool, fields, success):
     if fields.get("uncertain"):
         return "outcome unknown; check the workspace before retrying"
+    if tool == "which" and "requested" in fields:
+        result = (f"{int(fields['count'])} of {int(fields['requested'])} programs found"
+                  if success else "discovery failed")
+        for inventory, error in fields.get("errors", {}).items():
+            result += f" · {inventory}: {error}"
+        return result
     if not success:
         return str(fields.get("error", "failed"))
     if "count" not in fields:
@@ -620,35 +628,80 @@ def cmd_steps(state, args):
     emit_line(state, f"Workspace steps: {chat['steps']}")
 
 
-def start_workspace_ask(state, args, access):
+class WorkspaceRequest(NamedTuple):
+    directory: str | None
+    prompt: str
+    sandbox_enabled: bool
+    workspace_roots: list[str]
+
+
+def parse_workspace_request(args):
+    sandbox = False
+    roots = []
+    while True:
+        token, args = split_first_arg(args)
+        if token == "--sandbox":
+            sandbox = True
+        elif token == "--workspace-bin":
+            root, args = split_first_arg(args)
+            if not root:
+                raise ValueError("--workspace-bin requires a relative root")
+            roots.append(root)
+        else:
+            if token == "--":
+                token, args = split_first_arg(args)
+            elif token.startswith("--"):
+                raise ValueError(f"Unknown option {token!r}. Use -- before the directory.")
+            return WorkspaceRequest(token, args, sandbox, roots)
+
+
+def start_tool_ask(state, args, access=None):
     chat = require_chat(state)
-    directory, prompt = split_first_arg(args)
-    if not directory or not prompt:
-        raise ValueError(f"Usage: /{access} DIR PROMPT")
-    fd = open_directory_fd(directory)
+    request = (parse_workspace_request(args) if access else
+               WorkspaceRequest(None, args.strip(), True, []))
+    if access and (not request.directory or not request.prompt):
+        raise ValueError(f"Usage: /{access} [--sandbox] [--workspace-bin ROOT] [--] DIR PROMPT")
+    if not request.prompt:
+        raise ValueError("Usage: /discover PROMPT")
+    options = dbus.Dictionary(signature="sv")
+    if request.sandbox_enabled:
+        options["sandbox"] = dbus.Boolean(True)
+        emit_line(state, "Sandbox discovery: /usr/local/bin → /usr/bin")
+    if request.workspace_roots:
+        options["workspace_roots"] = dbus.Array(request.workspace_roots, signature="s")
+        emit_line(state, "Workspace discovery: " + " → ".join(map(repr, request.workspace_roots)))
+    if request.sandbox_enabled or request.workspace_roots:
+        emit_line(state, "The provider receives matching paths for this turn. No programs are run.")
+    fd = open_directory_fd(request.directory) if access else None
     try:
         context = dbus.Array(chat["next_context"], signature="(sss)")
-        options = dbus.Dictionary({"access": access, "workspace": dbus.Array(
-            [dbus.types.UnixFd(fd)], signature="h")}, signature="sv")
+        if fd is not None:
+            options["access"] = access
+            options["workspace"] = dbus.Array([dbus.types.UnixFd(fd)], signature="h")
         run_id = str(chat["api"].AskWithTools(
-            prompt, dbus.Boolean(chat["share_history"]), context,
+            request.prompt, dbus.Boolean(chat["share_history"]), context,
             dbus.UInt32(chat["steps"]), options))
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
     chat["next_context"].clear()
-    chat["workspace"] = directory
+    chat["workspace"] = request.directory
     chat["run_id"] = run_id
     chat["streamed"] = False
-    trace_event(state, "WorkspaceAsk", f"access={access} run={run_id}")
+    trace_event(state, "AskWithTools", f"access={access} run={run_id}")
     show_prompt(state)
 
 
+def cmd_discover(state, args):
+    start_tool_ask(state, args)
+
+
 def cmd_read(state, args):
-    start_workspace_ask(state, args, "read")
+    start_tool_ask(state, args, "read")
 
 
 def cmd_write(state, args):
-    start_workspace_ask(state, args, "write")
+    start_tool_ask(state, args, "write")
 
 
 def decide_tool(state, args, approve):
@@ -740,9 +793,10 @@ COMMAND_TABLE = [
     ("Chats & History", "/export", "/export FILE", "Export history via sealed memfd to new JSONL", False, cmd_export),
     ("Chats & History", "/import", "/import FILE", "Import JSONL into empty chat via sealed memfd", False, cmd_import),
 
-    ("Workspace & Runs", "/read", "/read DIR PROMPT", "Allow reads, listings and recursive search for one turn", False, cmd_read),
-    ("Workspace & Runs", "/steps", "/steps N", "Tool calls per workspace turn (1–10, default 5)", False, cmd_steps),
-    ("Workspace & Runs", "/write", "/write DIR PROMPT", "Allow reads, listings and recursive search; approve each write or edit", False, cmd_write),
+    ("Workspace & Runs", "/discover", "/discover PROMPT", "Find sandbox executables for one turn", False, cmd_discover),
+    ("Workspace & Runs", "/read", "/read [--sandbox] [--workspace-bin ROOT] DIR PROMPT", "Allow reads, listings and recursive search for one turn", False, cmd_read),
+    ("Workspace & Runs", "/steps", "/steps N", "Tool calls per turn (1–10, default 5)", False, cmd_steps),
+    ("Workspace & Runs", "/write", "/write [--sandbox] [--workspace-bin ROOT] DIR PROMPT", "Allow reads, listings and recursive search; approve each write or edit", False, cmd_write),
     ("Workspace & Runs", "/approve", "/approve ID", "Approve pending write/edit within 120s", True, cmd_approve),
     ("Workspace & Runs", "/deny", "/deny ID", "Deny pending write/edit", True, cmd_deny),
     ("Workspace & Runs", "/amend", "/amend TEXT", "Queue a prompt amendment for active run", True, cmd_amend),

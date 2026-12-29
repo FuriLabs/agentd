@@ -185,7 +185,7 @@ impl Bubblewrap {
         let output = match self.run(&task, cancelled) {
             Ok(output) => output,
             Err(SandboxError::Cleanup { recovery, .. }) => {
-                // Dropping a failed retry also runs the scope's last-resort cleanup.
+                // The scope logs cleanup failures. Never restart the probe.
                 drop(recovery.retry());
                 return Err(DiscoveryError::Unavailable);
             }
@@ -210,6 +210,39 @@ mod tests {
         for bytes in [&[][..], &[1], &[0, 3], &[0, ACCESS_DENIED], &[1, 0, 0]] {
             assert!(ProbeResponse::decode(bytes, 2, &[InventoryKind::Sandbox]).is_none());
         }
+    }
+
+    #[test]
+    #[ignore = "requires Bubblewrap and systemd user scopes"]
+    fn discovery_omits_or_restricts_the_original_write_grant() {
+        let root = crate::tests::workspace::TestWorkspace::new();
+        let grant = Workspace::new(
+            File::open(&root.0).unwrap().into(),
+            WorkspaceAccess::ReadWrite,
+        )
+        .unwrap();
+        for (workspace, check) in [
+            (
+                None,
+                "test \"$PWD\" = / && test ! -e /workspace && test ! -e /proc/self/fd/3",
+            ),
+            (
+                Some(&grant),
+                "test \"$PWD\" = /workspace && ! touch /workspace/created",
+            ),
+        ] {
+            let runner = Bubblewrap::for_discovery(workspace).unwrap();
+            let task = SandboxTask {
+                program: Path::new("/usr/bin/sh"),
+                args: &["-c".into(), check.into()],
+            };
+            assert_eq!(
+                runner.run(&task, || false).unwrap().outcome(),
+                SandboxOutcome::Exited(0)
+            );
+        }
+        assert!(!root.0.join("created").exists());
+        assert_eq!(grant.access, WorkspaceAccess::ReadWrite);
     }
 
     #[test]

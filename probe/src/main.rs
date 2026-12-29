@@ -1,5 +1,14 @@
-use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+use agentd_probe::{
+    ACCESS_DENIED, SANDBOX_SEARCH_ROOTS, UNAVAILABLE, are_valid_program_names,
+    are_valid_workspace_roots,
+};
+use rustix::fs::{CWD, FileType, Mode, OFlags, ResolveFlags, fstat, openat2, readlinkat};
 use std::os::fd::{AsFd, AsRawFd};
+use std::{
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 fn is_executable(target: impl AsFd) -> std::io::Result<bool> {
     // rustix 1.1.6 rejects EMPTY_PATH before entering the kernel.
@@ -22,17 +31,6 @@ fn is_executable(target: impl AsFd) -> std::io::Result<bool> {
         _ => Err(error),
     }
 }
-
-use agentd_probe::{
-    ACCESS_DENIED, SANDBOX_SEARCH_ROOTS, UNAVAILABLE, are_valid_program_names,
-    are_valid_workspace_roots,
-};
-use rustix::fs::{FileType, fstat, readlinkat};
-use std::{
-    io::{self, Write},
-    path::{Path, PathBuf},
-    process::ExitCode,
-};
 
 fn main() -> ExitCode {
     let Ok(args) = std::env::args_os()
@@ -63,6 +61,16 @@ fn probe(args: &[String]) -> Option<Vec<u8>> {
     {
         return None;
     }
+    // An all-miss batch must not mask an unsupported effective-access syscall.
+    let root = openat2(
+        CWD,
+        "/",
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )
+    .ok()?;
+    is_executable(root).ok()?.then_some(())?;
     let mut result = Vec::new();
     if flag == "1" {
         result.extend(search(
