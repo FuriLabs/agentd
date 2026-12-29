@@ -628,9 +628,11 @@ def start_workspace_ask(state, args, access):
     fd = open_directory_fd(directory)
     try:
         context = dbus.Array(chat["next_context"], signature="(sss)")
-        run_id = str(chat["api"].AskWithWorkspace(
-            prompt, dbus.Boolean(chat["share_history"]), context, dbus.types.UnixFd(fd),
-            access, dbus.UInt32(chat["steps"])))
+        options = dbus.Dictionary({"access": access, "workspace": dbus.Array(
+            [dbus.types.UnixFd(fd)], signature="h")}, signature="sv")
+        run_id = str(chat["api"].AskWithTools(
+            prompt, dbus.Boolean(chat["share_history"]), context,
+            dbus.UInt32(chat["steps"]), options))
     finally:
         os.close(fd)
     chat["next_context"].clear()

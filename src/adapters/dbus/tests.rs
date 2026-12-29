@@ -31,10 +31,19 @@ type WorkspaceArgs<'a> = (
     &'a str,
     bool,
     Vec<(&'a str, &'a str, &'a str)>,
-    Fd<'a>,
-    &'a str,
     u32,
+    std::collections::HashMap<&'a str, zbus::Variant<'a>>,
 );
+
+fn workspace_options<'a>(
+    dir: &'a File,
+    access: &'a str,
+) -> std::collections::HashMap<&'a str, zbus::Variant<'a>> {
+    std::collections::HashMap::from([
+        ("workspace", zbus::Variant::from(vec![Fd::from(dir)])),
+        ("access", zbus::Variant::from(access)),
+    ])
+}
 
 fn workspace_args<'a>(
     prompt: &'a str,
@@ -42,7 +51,13 @@ fn workspace_args<'a>(
     access: &'a str,
     limit: u32,
 ) -> WorkspaceArgs<'a> {
-    (prompt, false, Vec::new(), Fd::from(dir), access, limit)
+    (
+        prompt,
+        false,
+        Vec::new(),
+        limit,
+        workspace_options(dir, access),
+    )
 }
 
 struct Bus(Child);
@@ -388,7 +403,7 @@ fn invalid_workspace_reports_the_grant_that_failed() {
             .chat()
             .await
             .call::<_, _, String>(
-                "AskWithWorkspace",
+                "AskWithTools",
                 &workspace_args("Read notes", &file, "read", 1),
             )
             .await
@@ -498,10 +513,7 @@ async fn request_change(
     let dir = File::open(&workspace.0).unwrap();
     let mut requests = chat.receive_signal("ToolRequested").await.unwrap();
     let run: String = chat
-        .call(
-            "AskWithWorkspace",
-            &workspace_args(prompt, &dir, "write", 1),
-        )
+        .call("AskWithTools", &workspace_args(prompt, &dir, "write", 1))
         .await
         .unwrap();
     let event = requests.next().await.unwrap();
@@ -630,7 +642,7 @@ fn cancellation_or_disconnect_after_search_never_approves_an_edit() {
             let dir = File::open(&workspace.0).unwrap();
             let _: String = chat
                 .call(
-                    "AskWithWorkspace",
+                    "AskWithTools",
                     &workspace_args("Change tea", &dir, "write", 2),
                 )
                 .await
@@ -735,7 +747,7 @@ fn a_workspace_run_can_inspect_edit_and_verify_a_file() {
         let mut completed = chat.receive_signal("ToolCompleted").await.unwrap();
         let run: String = chat
             .call(
-                "AskWithWorkspace",
+                "AskWithTools",
                 &workspace_args("Inspect and update", &dir, "write", 4),
             )
             .await
@@ -783,7 +795,7 @@ fn denying_the_second_change_keeps_the_first_and_stops_tools() {
             for limit in [0, 11, u32::MAX] {
                 let error = chat
                     .call::<_, _, String>(
-                        "AskWithWorkspace",
+                        "AskWithTools",
                         &workspace_args("invalid", &dir, access, limit),
                     )
                     .await
@@ -795,7 +807,7 @@ fn denying_the_second_change_keeps_the_first_and_stops_tools() {
         let mut requests = chat.receive_signal("ToolRequested").await.unwrap();
         let run: String = chat
             .call(
-                "AskWithWorkspace",
+                "AskWithTools",
                 &workspace_args("Create then edit", &dir, "write", 10),
             )
             .await
@@ -863,6 +875,44 @@ fn tool_catalog_matches_the_workspace_search_schemas() {
 }
 
 #[test]
+fn tool_grants_reject_unknown_options_and_unpaired_directories() {
+    with_agent(async |client| {
+        client.open(None).await;
+        let chat = client.chat().await;
+        let root = TestWorkspace::new();
+        let dir = File::open(&root.0).unwrap();
+        for options in [
+            std::collections::HashMap::new(),
+            std::collections::HashMap::from([("host", zbus::Variant::from(true))]),
+            std::collections::HashMap::from([("access", zbus::Variant::from("read"))]),
+            std::collections::HashMap::from([(
+                "workspace",
+                zbus::Variant::from(vec![Fd::from(&dir)]),
+            )]),
+            std::collections::HashMap::from([
+                ("sandbox", zbus::Variant::from(true)),
+                ("workspace_roots", zbus::Variant::from(vec!["bin"])),
+            ]),
+        ] {
+            let error = chat
+                .call::<_, _, String>(
+                    "AskWithTools",
+                    &(
+                        "test",
+                        false,
+                        Vec::<(&str, &str, &str)>::new(),
+                        1u32,
+                        options,
+                    ),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(dbus_error(error), fdo::Error::InvalidArgs(_)));
+        }
+    });
+}
+
+#[test]
 fn workspace_turn_rejects_unknown_access_and_context_before_admission() {
     with_agent(async |client| {
         client.open(None).await;
@@ -876,14 +926,13 @@ fn workspace_turn_rejects_unknown_access_and_context_before_admission() {
         ] {
             let error = chat
                 .call::<_, _, String>(
-                    "AskWithWorkspace",
+                    "AskWithTools",
                     &(
                         "test",
                         false,
                         vec![(scope, "hint", "private")],
-                        Fd::from(&dir),
-                        access,
                         steps,
+                        workspace_options(&dir, access),
                     ),
                 )
                 .await
@@ -911,7 +960,7 @@ fn read_failures_do_not_expose_os_diagnostics_in_completion_signals() {
         let mut completed = chat.receive_signal("ToolCompleted").await.unwrap();
         let mut done = chat.receive_signal("RunCompleted").await.unwrap();
         let run: String = chat
-            .call("AskWithWorkspace", &workspace_args("Read", &dir, "read", 1))
+            .call("AskWithTools", &workspace_args("Read", &dir, "read", 1))
             .await
             .unwrap();
         let event = completed.next().await.unwrap();
@@ -958,14 +1007,13 @@ fn search_results_stay_out_of_replay_after_reopen_and_import() {
         let mut completed = chat.receive_signal("ToolCompleted").await.unwrap();
         let run: String = chat
             .call(
-                "AskWithWorkspace",
+                "AskWithTools",
                 &(
                     "Find text",
                     false,
                     vec![("turn", "hint", "context-sentinel")],
-                    Fd::from(&dir),
-                    "read",
                     5u32,
+                    workspace_options(&dir, "read"),
                 ),
             )
             .await
@@ -1076,7 +1124,7 @@ fn read_only_grant_lasts_one_turn_and_replays_the_answer() {
         let mut done = chat.receive_signal("RunCompleted").await.unwrap();
         let run: String = chat
             .call(
-                "AskWithWorkspace",
+                "AskWithTools",
                 &workspace_args("Read notes.txt", &dir, "read", 1),
             )
             .await

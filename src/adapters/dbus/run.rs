@@ -5,7 +5,7 @@ use super::{
     chat::{Chat, ChatState},
     tool::{ApprovalDecision, ChatToolExecutor, PendingApproval, ToolAnnouncement},
 };
-use crate::adapters::{execution::files::Workspace, logging::ErrorReport, storage::Transcript};
+use crate::adapters::{logging::ErrorReport, storage::Transcript};
 use crate::configs::dbus::EVENT_QUEUE;
 use crate::core::{
     context::ContextField,
@@ -29,7 +29,7 @@ pub(super) enum RunOperation {
         prompt: String,
         share_history: bool,
         fields: Vec<ContextField>,
-        workspace: Option<(Workspace, u32)>,
+        grant: Option<super::chat::RunToolGrant>,
     },
     Compact,
 }
@@ -290,13 +290,20 @@ impl Chat {
             prompt,
             share_history,
             fields,
-            workspace,
+            grant,
         } = operation
         else {
             return None;
         };
         let state = Arc::clone(&self.state);
-        let tools = workspace.and_then(|(workspace, limit)| {
+        let tools = grant.and_then(|grant| {
+            let super::chat::RunToolGrant {
+                workspace,
+                limit,
+                sandbox: _,
+                roots: _,
+            } = grant;
+            let workspace = workspace?;
             ToolGrant::new(
                 Box::new(ChatToolExecutor {
                     workspace,

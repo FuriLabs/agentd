@@ -217,46 +217,35 @@ impl Chat {
                 prompt,
                 share_history,
                 fields,
-                workspace: None,
+                grant: None,
             },
         )
     }
 
-    /// Grant one directory for this turn. Access must be "read" or "write".
+    /// Grant file access or executable discovery for this turn.
     #[zbus(out_args("run_id"))]
     #[expect(
         clippy::too_many_arguments,
         reason = "D-Bus wire signature and injected headers"
     )]
-    fn ask_with_workspace(
+    fn ask_with_tools(
         &self,
         prompt: String,
         share_history: bool,
         context: Vec<(String, String, String)>,
-        directory: OwnedFd,
-        access: &str,
         max_tool_calls: u32,
+        options: HashMap<String, OwnedVariant>,
         #[zbus(header)] header: Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<String> {
         drop(self.owner_state(&header)?);
-        let access = match access {
-            "read" => WorkspaceAccess::ReadOnly,
-            "write" => WorkspaceAccess::ReadWrite,
-            _ => {
-                return Err(fdo::Error::InvalidArgs(
-                    "access must be read or write".into(),
-                ));
-            }
-        };
         if !(1..=crate::configs::runs::MAX_TOOL_CALLS).contains(&max_tool_calls) {
             return Err(fdo::Error::InvalidArgs(
                 "max_tool_calls must be 1 to 10".into(),
             ));
         }
         let fields = Self::context_fields(context)?;
-        let workspace =
-            Workspace::new(directory.into(), access).map_err(AgentError::InvalidWorkspace)?;
+        let grant = RunToolGrant::parse(options, max_tool_calls)?;
         self.submit_run(
             &header,
             emitter,
@@ -264,7 +253,7 @@ impl Chat {
                 prompt,
                 share_history,
                 fields,
-                workspace: Some((workspace, max_tool_calls)),
+                grant: Some(grant),
             },
         )
     }
@@ -524,4 +513,71 @@ impl Chat {
         emitter: &SignalEmitter<'_>,
         run_id: &str,
     ) -> zbus::Result<()>;
+}
+
+pub(super) struct RunToolGrant {
+    pub workspace: Option<Workspace>,
+    pub limit: u32,
+    pub sandbox: bool,
+    pub roots: Vec<String>,
+}
+
+impl RunToolGrant {
+    fn parse(mut options: HashMap<String, OwnedVariant>, limit: u32) -> fdo::Result<Self> {
+        let invalid = || fdo::Error::InvalidArgs("invalid workspace or discovery options".into());
+        let mut take = |key: &str, signature: &str| {
+            let value = options.remove(key);
+            if value
+                .as_ref()
+                .is_some_and(|v| v.value_signature().to_string() != signature)
+            {
+                return Err(invalid());
+            }
+            Ok(value)
+        };
+        let sandbox = take("sandbox", "b")?
+            .map(bool::try_from)
+            .transpose()
+            .map_err(|_| invalid())?
+            .unwrap_or(false);
+        let roots = take("workspace_roots", "as")?
+            .map(Vec::<String>::try_from)
+            .transpose()
+            .map_err(|_| invalid())?
+            .unwrap_or_default();
+        let access = take("access", "s")?
+            .map(String::try_from)
+            .transpose()
+            .map_err(|_| invalid())?;
+        let mut dirs = take("workspace", "ah")?
+            .map(Vec::<zbus::Fd>::try_from)
+            .transpose()
+            .map_err(|_| invalid())?
+            .unwrap_or_default();
+        if !options.is_empty() || !agentd_probe::are_valid_workspace_roots(&roots) || dirs.len() > 1
+        {
+            return Err(invalid());
+        }
+        let workspace = match (dirs.pop(), access.as_deref()) {
+            (None, None) if sandbox && roots.is_empty() => None,
+            (Some(fd), Some(mode)) => {
+                let access = match mode {
+                    "read" => WorkspaceAccess::ReadOnly,
+                    "write" => WorkspaceAccess::ReadWrite,
+                    _ => return Err(invalid()),
+                };
+                Some(
+                    Workspace::new(fd.try_into().map_err(|_| invalid())?, access)
+                        .map_err(AgentError::InvalidWorkspace)?,
+                )
+            }
+            _ => return Err(invalid()),
+        };
+        Ok(Self {
+            workspace,
+            limit,
+            sandbox,
+            roots,
+        })
+    }
 }

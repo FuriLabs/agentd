@@ -17,6 +17,7 @@ dependencies = [
 name = "agentd"
 version = "0.1.0"
 dependencies = [
+ "agentd-probe",
  "async-trait",
  "bytes",
  "futures-util",
@@ -34,6 +35,14 @@ dependencies = [
  "tokio-util",
  "zbus",
  "zeroize",
+]
+
+[[package]]
+name = "agentd-probe"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix",
 ]
 
 [[package]]

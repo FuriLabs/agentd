@@ -7,12 +7,14 @@ description = "D-Bus AI service for FuriOS applications"
 publish = false
 
 [workspace]
+members = ["probe"]
 
 [profile.release]
 lto = "fat"
 codegen-units = 1
 
 [dependencies]
+agentd-probe = { path = "probe" }
 async-trait = "0.1.92"
 bytes = "1.12.2"
 futures-util = { version = "0.3.34", default-features = false }
