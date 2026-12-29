@@ -1,0 +1,246 @@
+use super::errors::DiscoveryError;
+use super::*;
+use agentd_probe::{ACCESS_DENIED, SANDBOX_SEARCH_ROOTS, UNAVAILABLE};
+use std::{fs::File, io, os::unix::fs::MetadataExt};
+
+#[cfg(test)]
+pub(crate) mod fixture;
+
+pub(crate) struct ExecutableDiscovery<'a> {
+    pub workspace: Option<&'a Workspace>,
+    pub sandbox_enabled: bool,
+    pub workspace_roots: &'a [String],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InventoryKind<'a> {
+    Sandbox,
+    Workspace(&'a [String]),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProgramLookup<'a> {
+    NotFound,
+    Found { root: &'a str },
+}
+
+pub(crate) struct InventoryResult<'a> {
+    pub inventory: InventoryKind<'a>,
+    pub lookups: Result<Vec<ProgramLookup<'a>>, DiscoveryError>,
+}
+
+impl<'a> InventoryKind<'a> {
+    fn lookup(self, record: u8) -> Option<ProgramLookup<'a>> {
+        if record == 0 {
+            return Some(ProgramLookup::NotFound);
+        }
+        let index = usize::from(record - 1);
+        let root = match self {
+            Self::Sandbox => *SANDBOX_SEARCH_ROOTS.get(index)?,
+            Self::Workspace(roots) => roots.get(index)?.as_str(),
+        };
+        Some(ProgramLookup::Found { root })
+    }
+
+    fn decode(self, records: &[u8]) -> Option<InventoryResult<'a>> {
+        let lookups = if records.iter().all(|&r| r == ACCESS_DENIED) {
+            Err(DiscoveryError::AccessDenied)
+        } else if records.iter().all(|&r| r == UNAVAILABLE) {
+            Err(DiscoveryError::Unavailable)
+        } else {
+            Ok(records
+                .iter()
+                .map(|&r| self.lookup(r))
+                .collect::<Option<Vec<_>>>()?)
+        };
+        Some(InventoryResult {
+            inventory: self,
+            lookups,
+        })
+    }
+}
+
+pub(crate) struct ProbeResponse<'a> {
+    pub inventories: Vec<InventoryResult<'a>>,
+}
+
+impl<'a> ProbeResponse<'a> {
+    fn decode(bytes: &[u8], count: usize, inventories: &[InventoryKind<'a>]) -> Option<Self> {
+        if count == 0 || bytes.len() != count * inventories.len() {
+            return None;
+        }
+        let inventories = bytes
+            .chunks_exact(count)
+            .zip(inventories)
+            .map(|(records, kind)| kind.decode(records))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { inventories })
+    }
+}
+
+impl<'a> ExecutableDiscovery<'a> {
+    pub(crate) fn discover(
+        &self,
+        names: &[String],
+        cancelled: &dyn Fn() -> bool,
+    ) -> ProbeResponse<'a> {
+        let mut inventories = Vec::with_capacity(2);
+        if self.sandbox_enabled {
+            inventories.push(InventoryKind::Sandbox);
+        }
+        let workspace = if self.workspace_roots.is_empty() {
+            None
+        } else {
+            inventories.push(InventoryKind::Workspace(self.workspace_roots));
+            self.workspace
+        };
+        Bubblewrap::for_discovery(workspace)
+            .map_err(|_| DiscoveryError::Unavailable)
+            .and_then(|runner| runner.discover_executables(self, names, &inventories, cancelled))
+            .unwrap_or_else(|error| ProbeResponse {
+                inventories: inventories
+                    .into_iter()
+                    .map(|inventory| InventoryResult {
+                        inventory,
+                        lookups: Err(error),
+                    })
+                    .collect(),
+            })
+    }
+}
+
+impl Bubblewrap {
+    fn open_trusted_probe() -> io::Result<File> {
+        #[cfg(not(test))]
+        let (path, owner) = ("/usr/libexec/agentd-probe", 0);
+        #[cfg(test)]
+        let (path, owner) = (
+            fixture::probe_path(),
+            std::fs::metadata("/proc/self")?.uid(),
+        );
+        let file = File::from(openat2(
+            CWD,
+            path,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )?);
+        let stat = file.metadata()?;
+        if !stat.is_file()
+            || stat.uid() != owner
+            || stat.mode() & 0o6022 != 0
+            || stat.mode() & 0o111 == 0
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(file)
+    }
+
+    fn for_discovery(workspace: Option<&Workspace>) -> io::Result<Bubblewrap> {
+        let workspace = workspace
+            .map(|grant| {
+                Workspace::new(
+                    grant.directory.try_clone()?.into(),
+                    WorkspaceAccess::ReadOnly,
+                )
+            })
+            .transpose()?;
+        Ok(Bubblewrap {
+            workspace,
+            probe: Some(Self::open_trusted_probe()?),
+            limits: SandboxLimits {
+                wall_time: Duration::from_secs(5),
+                memory_bytes: NonZeroU64::new(64 * 1024 * 1024).expect("positive memory limit"),
+                processes: NonZeroU32::new(16).expect("positive task limit"),
+                output_bytes: NonZeroUsize::new(8192).expect("positive output limit"),
+            },
+        })
+    }
+
+    fn discover_executables<'a>(
+        &self,
+        discovery: &ExecutableDiscovery<'a>,
+        names: &[String],
+        inventories: &[InventoryKind<'a>],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<ProbeResponse<'a>, DiscoveryError> {
+        let mut args = vec![
+            OsString::from(if discovery.sandbox_enabled { "1" } else { "0" }),
+            names.len().to_string().into(),
+        ];
+        args.extend(
+            names
+                .iter()
+                .chain(discovery.workspace_roots)
+                .map(OsString::from),
+        );
+        let task = SandboxTask {
+            program: Path::new("/agentd-probe"),
+            args: &args,
+        };
+        let output = match self.run(&task, cancelled) {
+            Ok(output) => output,
+            Err(SandboxError::Cleanup { recovery, .. }) => {
+                // Dropping a failed retry also runs the scope's last-resort cleanup.
+                drop(recovery.retry());
+                return Err(DiscoveryError::Unavailable);
+            }
+            Err(_) => return Err(DiscoveryError::Unavailable),
+        };
+        match output.outcome() {
+            SandboxOutcome::Exited(0) => {
+                ProbeResponse::decode(output.stdout(), names.len(), inventories)
+                    .ok_or(DiscoveryError::Unavailable)
+            }
+            SandboxOutcome::TimedOut => Err(DiscoveryError::Timeout),
+            _ => Err(DiscoveryError::Unavailable),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_incomplete_or_inconsistent_records() {
+        for bytes in [&[][..], &[1], &[0, 3], &[0, ACCESS_DENIED], &[1, 0, 0]] {
+            assert!(ProbeResponse::decode(bytes, 2, &[InventoryKind::Sandbox]).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires built probe and systemd user manager"]
+    fn discovery_runs_with_only_granted_mounts() {
+        let root = crate::tests::workspace::TestWorkspace::new();
+        std::fs::create_dir(root.0.join("tools")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", root.0.join("tools/true")).unwrap();
+        let grant = Workspace::new(
+            File::open(&root.0).unwrap().into(),
+            WorkspaceAccess::ReadWrite,
+        )
+        .unwrap();
+        for (system, roots) in [
+            (true, vec![]),
+            (false, vec!["tools".into()]),
+            (true, vec!["tools".into()]),
+        ] {
+            let results = ExecutableDiscovery {
+                workspace: Some(&grant),
+                sandbox_enabled: system,
+                workspace_roots: &roots,
+            }
+            .discover(&["true".into(), "missing-1234".into()], &|| false);
+            assert_eq!(results.inventories.len(), usize::from(system) + roots.len());
+            for result in results.inventories {
+                let root = match result.inventory {
+                    InventoryKind::Sandbox => "/usr/bin",
+                    InventoryKind::Workspace(_) => "tools",
+                };
+                assert_eq!(
+                    result.lookups.unwrap(),
+                    [ProgramLookup::Found { root }, ProgramLookup::NotFound]
+                );
+            }
+        }
+    }
+}

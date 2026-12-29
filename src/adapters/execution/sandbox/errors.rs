@@ -22,3 +22,13 @@ pub enum SandboxError {
         recovery: SandboxCleanup,
     },
 }
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum DiscoveryError {
+    #[error("access_denied")]
+    AccessDenied,
+    #[error("unavailable")]
+    Unavailable,
+    #[error("timeout")]
+    Timeout,
+}

@@ -106,7 +106,16 @@ impl TaskScope {
         runtime_us: u64,
     ) -> io::Result<Self> {
         // The child inherits only a duplicate. The grant itself remains close-on-exec.
-        let workspace = sandbox.workspace.directory.try_clone()?;
+        let workspace = sandbox
+            .workspace
+            .as_ref()
+            .map(|w| w.directory.try_clone())
+            .transpose()?;
+        let probe = sandbox
+            .probe
+            .as_ref()
+            .map(std::fs::File::try_clone)
+            .transpose()?;
         let (gate, gate_input) = UnixStream::pair()?;
         let (status, status_output) = UnixStream::pair()?;
         let (stdout, stdout_output) = UnixStream::pair()?;
@@ -171,13 +180,27 @@ impl TaskScope {
                 "/dev",
                 "--tmpfs",
                 "/tmp",
-                sandbox.workspace.access.mount_flag(),
-                &workspace.as_raw_fd().to_string(),
+            ]);
+        if let (Some(grant), Some(fd)) = (&sandbox.workspace, &workspace) {
+            command.args([
+                grant.access.mount_flag(),
+                &fd.as_raw_fd().to_string(),
                 "/workspace",
+            ]);
+        }
+        if let Some(fd) = &probe {
+            command.args(["--ro-bind-fd", &fd.as_raw_fd().to_string(), "/agentd-probe"]);
+        }
+        command
+            .args([
                 "--remount-ro",
                 "/",
                 "--chdir",
-                "/workspace",
+                if workspace.is_some() {
+                    "/workspace"
+                } else {
+                    "/"
+                },
                 "--json-status-fd",
                 &status_output.as_raw_fd().to_string(),
                 "--",
@@ -191,7 +214,9 @@ impl TaskScope {
         // SAFETY: The closure only changes flags on owned descriptors in the forked child.
         unsafe {
             command.pre_exec(move || {
-                fcntl_setfd(&workspace, FdFlags::empty())?;
+                for fd in workspace.iter().chain(&probe) {
+                    fcntl_setfd(fd, FdFlags::empty())?;
+                }
                 fcntl_setfd(&status_output, FdFlags::empty())?;
                 Ok(())
             });

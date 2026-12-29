@@ -1,5 +1,6 @@
 //! Bounded local command execution with Bubblewrap and systemd user scopes.
 
+pub(crate) mod discovery;
 mod errors;
 mod output;
 mod scope;
@@ -96,7 +97,8 @@ impl SandboxResult {
 
 /// Runs commands with private scratch space, a cleared environment, and a separate network namespace.
 pub struct Bubblewrap {
-    workspace: Workspace,
+    workspace: Option<Workspace>,
+    probe: Option<std::fs::File>,
     limits: SandboxLimits,
 }
 
@@ -123,15 +125,11 @@ impl Bubblewrap {
 
     /// Reuse an existing grant without resolving the host path again.
     pub fn new(workspace: Workspace, limits: SandboxLimits) -> Self {
-        Self { workspace, limits }
-    }
-
-    #[expect(
-        dead_code,
-        reason = "not registered until sandbox discovery is implemented"
-    )]
-    fn which(&self, _programs: &[String]) -> Result<SandboxResult, SandboxError> {
-        todo!("Discover programs inside the sandbox")
+        Self {
+            workspace: Some(workspace),
+            limits,
+            probe: None,
+        }
     }
 
     #[expect(
