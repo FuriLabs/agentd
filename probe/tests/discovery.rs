@@ -5,6 +5,25 @@ use std::{
 };
 
 #[test]
+fn invalid_batches_fail_without_partial_output() {
+    for args in [
+        &["0", "1", "true"][..],
+        &["2", "1", "true", "bin"],
+        &["1", "2", "true"],
+        &["1", "2", "true", "true"],
+        &["1", "1", "true", "../bin"],
+        &["1", "1", "true", "bin", "bin"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_agentd-probe"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
 fn search_is_ordered_and_never_runs_candidates() {
     let root = std::env::temp_dir().join(format!("probe-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
@@ -55,6 +74,10 @@ fn search_is_ordered_and_never_runs_candidates() {
     assert_eq!(run(&["a", "b"]), [2, 0, 0, 0, 1, 2, 2, 0]);
     assert_eq!(run(&["b", "a"]), [2, 0, 0, 0, 2, 1, 1, 0]);
     assert_eq!(run(&["a"]), [2, 0, 0, 0, 1, 0, 0, 0]);
+    symlink("a", root.join("alias")).unwrap();
+    symlink("true/", root.join("a/system")).unwrap();
+    symlink("escape", root.join("a/escape")).unwrap();
+    assert_eq!(run(&["alias"]), [2, 0, 0, 0, 1, 0, 0, 0]);
     assert!(!root.join("ran").exists());
     fs::remove_dir_all(root).unwrap();
 }

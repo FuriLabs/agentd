@@ -1,14 +1,20 @@
-//! Input limits shared by the daemon and its sandbox probe.
+//! Shared discovery contract. Each inventory returns one byte per name, sandbox first.
+//! Zero means missing; positive root indices start at one. Errors fill the inventory.
 
+/// Sandbox directories in search order.
 pub const SANDBOX_SEARCH_ROOTS: [&str; 2] = ["/usr/local/bin", "/usr/bin"];
-// One byte per name in request order, sandbox first. Zero means miss.
+/// A root could not be inspected due to permissions.
 pub const ACCESS_DENIED: u8 = 254;
+/// The inventory could not be searched reliably.
 pub const UNAVAILABLE: u8 = 255;
 
+/// Maximum number of programs per request.
 pub const MAX_PROGRAMS: usize = 8;
 /// Maximum number of ordered workspace roots.
 pub const MAX_WORKSPACE_ROOTS: usize = 8;
+/// Maximum program name length in bytes.
 pub const MAX_PROGRAM_NAME_BYTES: usize = 64;
+const MAX_ROOT_BYTES: usize = 160;
 
 fn is_bounded_and_unique(items: &[String], maximum: usize) -> bool {
     items.len() <= maximum
@@ -18,15 +24,17 @@ fn is_bounded_and_unique(items: &[String], maximum: usize) -> bool {
             .all(|(i, item)| !items[..i].contains(item))
 }
 
+/// Check raw workspace-relative roots before path normalization.
 pub fn are_valid_workspace_roots(roots: &[String]) -> bool {
     is_bounded_and_unique(roots, MAX_WORKSPACE_ROOTS)
         && roots.iter().all(|root| {
-            root.len() <= 160
+            root.len() <= MAX_ROOT_BYTES
                 && !root.contains(char::is_control)
                 && root.split('/').all(|part| !matches!(part, "" | "." | ".."))
         })
 }
 
+/// Accept a nonempty batch of distinct ASCII basenames.
 pub fn are_valid_program_names(names: &[String]) -> bool {
     !names.is_empty()
         && is_bounded_and_unique(names, MAX_PROGRAMS)
