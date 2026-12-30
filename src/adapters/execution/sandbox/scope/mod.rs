@@ -237,6 +237,23 @@ impl TaskScope {
 
     fn command(program: impl AsRef<OsStr>) -> Command {
         let mut command = Command::new(program);
+        // Register before the launcher opts its handoff descriptors back in.
+        // SAFETY: only a flag-only syscall and errno capture run after fork.
+        // CLOEXEC leaves Rust's spawn error pipe usable until exec succeeds.
+        unsafe {
+            command.pre_exec(|| {
+                let result = libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                );
+                if result == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         command.env_clear().current_dir("/");
         for name in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
             if let Some(value) = env::var_os(name) {

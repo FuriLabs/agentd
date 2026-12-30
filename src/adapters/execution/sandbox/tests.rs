@@ -28,6 +28,9 @@ fn a_relative_executable_is_rejected() {
 #[test]
 #[ignore = "requires Bubblewrap and a cgroup v2 systemd user manager"]
 fn the_task_inherits_only_its_standard_descriptors() {
+    // A service launcher can leave descriptors open across exec.
+    let inherited = fs::File::open("/dev/null").unwrap();
+    rustix::io::fcntl_setfd(&inherited, rustix::io::FdFlags::empty()).unwrap();
     let workspace = TestWorkspace::new();
     let args = [
         "-I".into(),

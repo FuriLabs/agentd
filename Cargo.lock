@@ -24,6 +24,7 @@ dependencies = [
  "getrandom 0.4.4",
  "glib",
  "globset",
+ "libc",
  "reqwest",
  "rustix",
  "secrecy",
