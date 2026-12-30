@@ -11,7 +11,11 @@ impl ExecutableDiscovery<'_> {
         if !agentd_probe::are_valid_program_names(names) {
             return ToolExecution::client_failure("expected 1–8 unique program basenames");
         }
-        DiscoveryReport::from_results(names, self.discover(names, cancelled)).into_execution()
+        let response = self.discover(names, cancelled);
+        if cancelled() {
+            return ToolExecution::client_failure("cancelled");
+        }
+        DiscoveryReport::from_results(names, response).into_execution()
     }
 }
 
@@ -34,7 +38,7 @@ impl InventoryKind<'_> {
 struct DiscoveryReport {
     inventories: serde_json::Map<String, Value>,
     found: Vec<bool>,
-    errors: HashMap<&'static str, String>,
+    errors: HashMap<&'static str, &'static str>,
 }
 
 impl DiscoveryReport {
@@ -48,7 +52,7 @@ impl DiscoveryReport {
             let inventory = result.inventory;
             let entries = match result.lookups {
                 Err(error) => {
-                    let code = error.to_string();
+                    let code = error.code();
                     let entry = json!({"$error":code});
                     report.errors.insert(inventory.name(), code);
                     entry

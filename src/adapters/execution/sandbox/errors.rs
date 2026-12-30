@@ -25,10 +25,20 @@ pub enum SandboxError {
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum DiscoveryError {
-    #[error("access_denied")]
+    #[error("access to a search root was denied")]
     AccessDenied,
-    #[error("unavailable")]
+    #[error("executable discovery is unavailable")]
     Unavailable,
-    #[error("timeout")]
+    #[error("executable discovery timed out")]
     Timeout,
+}
+
+impl DiscoveryError {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::AccessDenied => "access_denied",
+            Self::Unavailable => "unavailable",
+            Self::Timeout => "timeout",
+        }
+    }
 }

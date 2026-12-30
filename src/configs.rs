@@ -89,6 +89,13 @@ pub mod files {
     pub const MAX_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 }
 
+pub mod discovery {
+    pub const WALL_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+    pub const MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+    pub const PROCESSES: u32 = 16;
+    pub const OUTPUT_BYTES: usize = 8192;
+}
+
 pub mod sandbox {
     use std::time::Duration;
     pub const CHECK_INTERVAL: Duration = Duration::from_millis(10);

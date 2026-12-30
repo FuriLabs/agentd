@@ -1,5 +1,6 @@
 use super::errors::DiscoveryError;
 use super::*;
+use crate::{adapters::logging::ErrorReport, configs::discovery as limits};
 use agentd_probe::{ACCESS_DENIED, SANDBOX_SEARCH_ROOTS, UNAVAILABLE};
 use std::{fs::File, io, os::unix::fs::MetadataExt};
 
@@ -99,7 +100,10 @@ impl<'a> ExecutableDiscovery<'a> {
             self.workspace
         };
         Bubblewrap::for_discovery(workspace)
-            .map_err(|_| DiscoveryError::Unavailable)
+            .map_err(|error| {
+                ErrorReport::log_here("discovery setup", &error.to_string());
+                DiscoveryError::Unavailable
+            })
             .and_then(|runner| runner.discover_executables(self, names, &inventories, cancelled))
             .unwrap_or_else(|error| ProbeResponse {
                 inventories: inventories
@@ -153,10 +157,11 @@ impl Bubblewrap {
             workspace,
             probe: Some(Self::open_trusted_probe()?),
             limits: SandboxLimits {
-                wall_time: Duration::from_secs(5),
-                memory_bytes: NonZeroU64::new(64 * 1024 * 1024).expect("positive memory limit"),
-                processes: NonZeroU32::new(16).expect("positive task limit"),
-                output_bytes: NonZeroUsize::new(8192).expect("positive output limit"),
+                wall_time: limits::WALL_TIME,
+                memory_bytes: NonZeroU64::new(limits::MEMORY_BYTES).expect("positive memory limit"),
+                processes: NonZeroU32::new(limits::PROCESSES).expect("positive task limit"),
+                output_bytes: NonZeroUsize::new(limits::OUTPUT_BYTES)
+                    .expect("positive output limit"),
             },
         })
     }
@@ -189,15 +194,25 @@ impl Bubblewrap {
                 drop(recovery.retry());
                 return Err(DiscoveryError::Unavailable);
             }
-            Err(_) => return Err(DiscoveryError::Unavailable),
+            Err(error) => {
+                ErrorReport::log_here("discovery", &error.to_string());
+                return Err(DiscoveryError::Unavailable);
+            }
         };
         match output.outcome() {
             SandboxOutcome::Exited(0) => {
-                ProbeResponse::decode(output.stdout(), names.len(), inventories)
-                    .ok_or(DiscoveryError::Unavailable)
+                ProbeResponse::decode(output.stdout(), names.len(), inventories).ok_or_else(|| {
+                    ErrorReport::log_here("discovery", "invalid probe response");
+                    DiscoveryError::Unavailable
+                })
             }
             SandboxOutcome::TimedOut => Err(DiscoveryError::Timeout),
-            _ => Err(DiscoveryError::Unavailable),
+            // The tool reports cancellation for the whole batch.
+            SandboxOutcome::Cancelled => Err(DiscoveryError::Unavailable),
+            outcome => {
+                ErrorReport::log_here("discovery", &format!("probe stopped: {outcome:?}"));
+                Err(DiscoveryError::Unavailable)
+            }
         }
     }
 }

@@ -18,7 +18,7 @@ pub enum ToolSummary {
         requested: u32,
         count: u32,
         success: bool,
-        errors: std::collections::HashMap<&'static str, String>,
+        errors: std::collections::HashMap<&'static str, &'static str>,
     },
     Succeeded,
     Search {
