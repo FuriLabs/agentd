@@ -2,7 +2,6 @@
 
 use std::{
     fmt,
-    mem::DropGuard,
     num::NonZeroUsize,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -204,16 +203,14 @@ impl RunCoordinator {
     {
         let progress = self.lock_admission()?.admit(session_id, run_id)?;
         // A dropped future or panic skips finish. Only scoped work has no cleanup to retry.
-        let reservation = DropGuard::new(run_id, |id| {
-            self.admission
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .release(id);
-        });
+        let reservation = ReservationGuard {
+            admission: &self.admission,
+            run_id: Some(run_id),
+        };
         self.emit(progress.run, RunEventKind::Admitted);
         let result = work(&RunCancellation(&progress)).await;
         self.begin_cleanup(&progress);
-        DropGuard::dismiss(reservation);
+        reservation.dismiss();
         self.finish(progress.run, &result)?;
         result
     }
@@ -271,6 +268,28 @@ impl RunCoordinator {
 impl Default for RunCoordinator {
     fn default() -> Self {
         Self::new(DEFAULT_MAX_ACTIVE_RUNS)
+    }
+}
+
+struct ReservationGuard<'a> {
+    admission: &'a Mutex<RunAdmission>,
+    run_id: Option<RunId>,
+}
+
+impl ReservationGuard<'_> {
+    fn dismiss(mut self) {
+        self.run_id = None;
+    }
+}
+
+impl Drop for ReservationGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.run_id {
+            self.admission
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .release(id);
+        }
     }
 }
 

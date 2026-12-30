@@ -2,7 +2,7 @@
 name = "agentd"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.99.1"
 description = "D-Bus AI service for FuriOS applications"
 publish = false
 
@@ -16,20 +16,20 @@ codegen-units = 1
 [dependencies]
 agentd-probe = { path = "probe" }
 async-trait = "0.1.92"
-bytes = "1.12.2"
+bytes = "1.12.1"
 futures-util = { version = "0.3.34", default-features = false }
-getrandom = { version = "0.4.4", features = ["std"] }
-glib = { version = "0.22.11", default-features = false, features = ["v2_68"] }
+getrandom = { version = "0.4.2", features = ["std"] }
+glib = { version = "0.22.10", default-features = false, features = ["v2_68"] }
 globset = { version = "0.4.21", default-features = false }
 libc = "0.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
 rustix = { version = "1.1.6", features = ["fs"] }
 secrecy = "0.10.3"
 secret-service = { version = "6.0.0", default-features = false, features = ["rt-tokio", "crypto-rust"] }
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 thiserror = "2.0.21"
-tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["io", "rt"] }
-zbus = { version = "6.8.0", default-features = false, features = ["tokio", "proxy", "service"] }
-zeroize = "1.9.2"
+zbus = { version = "6.3.0", default-features = false, features = ["tokio", "proxy", "service"] }
+zeroize = "1.9.1"
