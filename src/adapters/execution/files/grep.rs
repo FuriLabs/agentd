@@ -19,10 +19,13 @@ impl Workspace {
         search: &ValidatedSearch<'_>,
         budget: &mut SearchBudget<'_>,
     ) -> Result<SearchReport, WorkspaceError> {
-        let include = search.include.map(glob::compile_glob_pattern).transpose()?;
-        let mut results = SearchResults::<GrepMatch>::new(search.limit);
+        let include = search
+            .include()
+            .map(glob::compile_glob_pattern)
+            .transpose()?;
+        let mut results = SearchResults::<GrepMatch>::new(search.limit());
         let mut scanner = LineScanner::default();
-        let reason = self.walk_files(search.root, budget, |entry, budget| {
+        let reason = self.walk_files(search.root(), budget, |entry, budget| {
             if include
                 .as_ref()
                 .is_some_and(|filter| !filter.is_match(entry.relative_path))
@@ -33,7 +36,7 @@ impl Workspace {
             results.collect_file(|matches| {
                 scanner.scan(reader, budget, |number, text| {
                     if let Some(found) =
-                        GrepMatch::from_line(entry.path, number, text, search.pattern)
+                        GrepMatch::from_line(entry.path, number, text, search.pattern())
                     {
                         matches.push(found)?;
                     }

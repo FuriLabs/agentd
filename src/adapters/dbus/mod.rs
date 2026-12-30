@@ -2,6 +2,7 @@
 mod chat;
 mod credentials;
 mod errors;
+mod grant;
 mod provider;
 mod registry;
 mod run;

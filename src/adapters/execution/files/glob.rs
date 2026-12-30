@@ -21,9 +21,9 @@ impl Workspace {
         search: &ValidatedSearch<'_>,
         budget: &mut SearchBudget<'_>,
     ) -> Result<SearchReport, WorkspaceError> {
-        let matcher = compile_glob_pattern(search.pattern)?;
-        let mut results = SearchResults::<String>::new(search.limit);
-        let reason = self.walk_files(search.root, budget, |entry, _| {
+        let matcher = compile_glob_pattern(search.pattern())?;
+        let mut results = SearchResults::<String>::new(search.limit());
+        let reason = self.walk_files(search.root(), budget, |entry, _| {
             if matcher.is_match(entry.relative_path) {
                 results.push(entry.path.to_owned())?;
             }

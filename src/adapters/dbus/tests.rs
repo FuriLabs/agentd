@@ -981,6 +981,50 @@ fn read_failures_do_not_expose_os_diagnostics_in_completion_signals() {
 
 #[test]
 #[ignore = "requires Bubblewrap and systemd user scopes"]
+fn discovery_uses_the_first_matching_workspace_root() {
+    crate::adapters::execution::sandbox::discovery::fixture::probe_path();
+    with_agent(async |client| {
+        client.open(None).await;
+        let root = TestWorkspace::new();
+        for name in ["a", "b"] {
+            let directory = root.0.join(name);
+            std::fs::create_dir(&directory).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", directory.join("test-tool")).unwrap();
+        }
+        let dir = File::open(&root.0).unwrap();
+        let mut options = workspace_options(&dir, "read");
+        options.insert("workspace_roots", zbus::Variant::from(vec!["b", "a"]));
+        let (port, server) = chat_server::serve_tool_turn(
+            "/chat",
+            [
+                tool_proposal("which", json!({"programs":["test-tool"]})),
+                json!({"choices":[{"message":{"role":"assistant","content":"Found."}}]}),
+            ],
+        );
+        let chat = client.chat_with_provider(port).await;
+        let mut done = chat.receive_signal("RunCompleted").await.unwrap();
+        let run: String = chat
+            .call(
+                "AskWithTools",
+                &(
+                    "find",
+                    false,
+                    Vec::<(&str, &str, &str)>::new(),
+                    1u32,
+                    options,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(Client::answer(&chat, &run, &mut done).await, "Found.");
+        let reply = server.join().unwrap()[1].to_string();
+        assert!(reply.contains("/workspace/b/test-tool"));
+        assert!(!reply.contains("/workspace/a/test-tool"));
+    });
+}
+
+#[test]
+#[ignore = "requires Bubblewrap and systemd user scopes"]
 fn discovery_is_private_and_costs_one_step() {
     // Build before the mock provider starts its response deadline.
     crate::adapters::execution::sandbox::discovery::fixture::probe_path();

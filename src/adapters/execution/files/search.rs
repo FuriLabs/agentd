@@ -86,14 +86,30 @@ impl<T: SearchItem> SearchResults<T> {
 }
 
 pub(super) struct ValidatedSearch<'a> {
-    pub root: &'a str,
-    pub pattern: &'a str,
-    pub include: Option<&'a str>,
-    pub limit: usize,
+    root: &'a str,
+    pattern: &'a str,
+    include: Option<&'a str>,
+    limit: usize,
 }
 
 impl<'a> ValidatedSearch<'a> {
+    pub fn root(&self) -> &'a str {
+        self.root
+    }
+    pub fn pattern(&self) -> &'a str {
+        self.pattern
+    }
+    pub fn include(&self) -> Option<&'a str> {
+        self.include
+    }
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
     pub fn for_glob(args: &SearchArguments<'a>) -> Result<Self, WorkspaceError> {
+        if args.include.is_some() {
+            return Err(WorkspaceError::Arguments);
+        }
         Self::parse(args, Tool::Glob)
     }
 

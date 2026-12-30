@@ -8,9 +8,9 @@ use std::{fs::File, io, os::unix::fs::MetadataExt};
 pub(crate) mod fixture;
 
 pub(crate) struct ExecutableDiscovery<'a> {
-    pub workspace: Option<&'a Workspace>,
-    pub sandbox_enabled: bool,
-    pub workspace_roots: &'a [String],
+    workspace: Option<&'a Workspace>,
+    sandbox_enabled: bool,
+    workspace_roots: &'a [String],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +84,26 @@ impl<'a> ProbeResponse<'a> {
 }
 
 impl<'a> ExecutableDiscovery<'a> {
+    pub(crate) fn new(
+        workspace: Option<&'a Workspace>,
+        sandbox_enabled: bool,
+        workspace_roots: &'a [String],
+    ) -> Option<Self> {
+        let workspace = if workspace_roots.is_empty() {
+            if !sandbox_enabled {
+                return None;
+            }
+            None
+        } else {
+            Some(workspace?)
+        };
+        Some(Self {
+            workspace,
+            sandbox_enabled,
+            workspace_roots,
+        })
+    }
+
     pub(crate) fn discover(
         &self,
         names: &[String],
@@ -93,13 +113,10 @@ impl<'a> ExecutableDiscovery<'a> {
         if self.sandbox_enabled {
             inventories.push(InventoryKind::Sandbox);
         }
-        let workspace = if self.workspace_roots.is_empty() {
-            None
-        } else {
+        if self.workspace.is_some() {
             inventories.push(InventoryKind::Workspace(self.workspace_roots));
-            self.workspace
-        };
-        Bubblewrap::for_discovery(workspace)
+        }
+        Bubblewrap::for_discovery(self.workspace)
             .map_err(|error| {
                 ErrorReport::log_here("discovery setup", &error.to_string());
                 DiscoveryError::Unavailable
@@ -274,15 +291,15 @@ mod tests {
         for (system, roots) in [
             (true, vec![]),
             (false, vec!["tools".into()]),
-            (true, vec!["tools".into()]),
+            (true, vec!["missing".into(), "tools".into()]),
         ] {
-            let results = ExecutableDiscovery {
-                workspace: Some(&grant),
-                sandbox_enabled: system,
-                workspace_roots: &roots,
-            }
-            .discover(&["true".into(), "missing-1234".into()], &|| false);
-            assert_eq!(results.inventories.len(), usize::from(system) + roots.len());
+            let results = ExecutableDiscovery::new(Some(&grant), system, &roots)
+                .unwrap()
+                .discover(&["true".into(), "missing-1234".into()], &|| false);
+            assert_eq!(
+                results.inventories.len(),
+                usize::from(system) + usize::from(!roots.is_empty())
+            );
             for result in results.inventories {
                 let root = match result.inventory {
                     InventoryKind::Sandbox => "/usr/bin",

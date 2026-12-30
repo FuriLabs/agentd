@@ -29,7 +29,7 @@ pub(super) enum RunOperation {
         prompt: String,
         share_history: bool,
         fields: Vec<ContextField>,
-        grant: Option<super::chat::RunToolGrant>,
+        grant: Option<super::grant::RunToolGrant>,
     },
     Compact,
 }

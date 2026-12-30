@@ -74,6 +74,11 @@ fn search_is_ordered_and_never_runs_candidates() {
     assert_eq!(run(&["a", "b"]), [2, 0, 0, 0, 1, 2, 2, 0]);
     assert_eq!(run(&["b", "a"]), [2, 0, 0, 0, 2, 1, 1, 0]);
     assert_eq!(run(&["a"]), [2, 0, 0, 0, 1, 0, 0, 0]);
+    symlink("a/true", root.join("local")).unwrap();
+    symlink("./../local", root.join("escape")).unwrap();
+    symlink("../escape", root.join("a/escape")).unwrap();
+    assert_eq!(run(&["a"]), [2, 0, 0, 0, 1, 0, 0, 0]);
+    fs::remove_file(root.join("a/escape")).unwrap();
     symlink("a", root.join("alias")).unwrap();
     symlink("true/", root.join("a/system")).unwrap();
     symlink("escape", root.join("a/escape")).unwrap();

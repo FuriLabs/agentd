@@ -106,12 +106,7 @@ fn glob_matches_relative_to_the_start_and_returns_readable_workspace_paths() {
     ] {
         let output = workspace
             .glob(
-                &ValidatedSearch {
-                    root: "src",
-                    pattern,
-                    limit: 30,
-                    include: None,
-                },
+                &glob_search("src", pattern, &30.into()),
                 &mut super::traversal::SearchBudget::new(&|| false),
             )
             .unwrap();
@@ -123,12 +118,7 @@ fn glob_matches_relative_to_the_start_and_returns_readable_workspace_paths() {
     assert!(
         workspace
             .glob(
-                &ValidatedSearch {
-                    root: "src",
-                    pattern: "[unclosed",
-                    limit: 30,
-                    include: None
-                },
+                &glob_search("src", "[unclosed", &30.into()),
                 &mut super::traversal::SearchBudget::new(&|| false)
             )
             .is_err()
@@ -144,12 +134,7 @@ fn glob_can_find_a_file_beyond_the_list_limit() {
     let workspace = grant(&root, WorkspaceAccess::ReadOnly);
     let output = workspace
         .glob(
-            &ValidatedSearch {
-                root: ".",
-                pattern: "item-109",
-                limit: 30,
-                include: None,
-            },
+            &glob_search(".", "item-109", &30.into()),
             &mut super::traversal::SearchBudget::new(&|| false),
         )
         .unwrap();
@@ -169,15 +154,7 @@ fn glob_stops_without_exposing_an_unsorted_directory_prefix() {
     let mut budget = super::traversal::SearchBudget::new(&|| false);
     budget.remaining_entries = 3;
     let output = workspace
-        .glob(
-            &ValidatedSearch {
-                root: ".",
-                pattern: "*",
-                limit: 1,
-                include: None,
-            },
-            &mut budget,
-        )
+        .glob(&glob_search(".", "*", &1.into()), &mut budget)
         .unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&output.json).unwrap(),
@@ -185,12 +162,7 @@ fn glob_stops_without_exposing_an_unsorted_directory_prefix() {
     );
     let output = workspace
         .glob(
-            &ValidatedSearch {
-                root: ".",
-                pattern: "*",
-                limit: 1,
-                include: None,
-            },
+            &glob_search(".", "*", &1.into()),
             &mut super::traversal::SearchBudget::new(&|| false),
         )
         .unwrap();
@@ -431,4 +403,18 @@ fn paths_cannot_escape_through_links_or_parent_components() {
         ToolOutcome::Failed(_)
     ));
     assert!(!outside.0.join("new").exists());
+}
+
+fn glob_search<'a>(
+    path: &'a str,
+    pattern: &'a str,
+    limit: &'a serde_json::Number,
+) -> ValidatedSearch<'a> {
+    ValidatedSearch::for_glob(&crate::core::tools::SearchArguments {
+        path,
+        pattern,
+        include: None,
+        limit: Some(limit),
+    })
+    .unwrap()
 }

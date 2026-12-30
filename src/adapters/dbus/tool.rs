@@ -1,9 +1,9 @@
-use super::chat::RunToolGrant;
+use super::grant::RunToolGrant;
 use super::{
     chat::Chat,
     run::{RunActivity, RunEvent},
 };
-use crate::adapters::execution::sandbox::discovery::ExecutableDiscovery;
+
 use crate::configs::dbus::APPROVAL_TIMEOUT;
 use crate::core::{
     conversation::{ToolCallId, ToolOutcome, ToolRequest},
@@ -162,28 +162,6 @@ impl Chat {
     }
 }
 
-impl RunToolGrant {
-    fn enabled_tools(&self) -> Vec<Tool> {
-        let mut tools = self
-            .workspace
-            .as_ref()
-            .map(|w| w.tools().to_vec())
-            .unwrap_or_default();
-        if self.sandbox_enabled || !self.workspace_roots.is_empty() {
-            tools.push(Tool::Which);
-        }
-        tools
-    }
-
-    fn discovery(&self) -> ExecutableDiscovery<'_> {
-        ExecutableDiscovery {
-            workspace: self.workspace.as_ref(),
-            sandbox_enabled: self.sandbox_enabled,
-            workspace_roots: &self.workspace_roots,
-        }
-    }
-}
-
 impl ChatToolExecutor {
     pub(super) fn new(grant: RunToolGrant, events: mpsc::Sender<RunEvent>) -> Self {
         let tools = grant.enabled_tools();
@@ -285,9 +263,12 @@ impl ToolExecutor for ChatToolExecutor {
                 return ToolExecution::client_failure("invalid discovery arguments");
             };
             let names = args.names().map(str::to_owned).collect::<Vec<_>>();
-            return self.grant.discovery().which(&names, cancelled);
+            return match self.grant.discovery() {
+                Some(discovery) => discovery.which(&names, cancelled),
+                None => ToolExecution::client_failure("discovery not granted"),
+            };
         }
-        match self.grant.workspace.as_mut() {
+        match self.grant.workspace_mut() {
             Some(workspace) => workspace.execute(request, cancelled),
             None => ToolOutcome::Failed("tool unavailable".into()).into(),
         }
