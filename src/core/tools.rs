@@ -87,12 +87,13 @@ pub(crate) struct DiscoveryArguments<'a> {
 impl<'a> DiscoveryArguments<'a> {
     fn parse(args: &'a Map<String, Value>) -> Option<Self> {
         let programs = args.get("programs")?.as_array()?;
-        if args.len() != 1 || programs.len() > agentd_probe::MAX_PROGRAMS {
+        if args.len() != 1 || programs.len() > crate::configs::discovery::MAX_PROGRAMS {
             return None;
         }
         for program in programs {
             let name = program.as_str()?;
-            if name.len() > agentd_probe::MAX_PROGRAM_NAME_BYTES || name.contains('\0') {
+            if name.len() > crate::configs::discovery::MAX_PROGRAM_NAME_BYTES || name.contains('\0')
+            {
                 return None;
             }
         }

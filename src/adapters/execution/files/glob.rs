@@ -4,7 +4,7 @@ use super::traversal::SearchBudget;
 use super::{Workspace, WorkspaceError};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
-pub(super) fn compile_glob_pattern(pattern: &str) -> Result<GlobSet, WorkspaceError> {
+pub(super) fn compile(pattern: &str) -> Result<GlobSet, WorkspaceError> {
     let glob = GlobBuilder::new(pattern)
         .literal_separator(true)
         .build()
@@ -21,8 +21,8 @@ impl Workspace {
         search: &ValidatedSearch<'_>,
         budget: &mut SearchBudget<'_>,
     ) -> Result<SearchReport, WorkspaceError> {
-        let matcher = compile_glob_pattern(search.pattern())?;
-        let mut results = SearchResults::<String>::new(search.limit());
+        let matcher = compile(search.pattern())?;
+        let mut results = SearchResults::paths(search.limit());
         let reason = self.walk_files(search.root(), budget, |entry, _| {
             if matcher.is_match(entry.relative_path) {
                 results.push(entry.path.to_owned())?;

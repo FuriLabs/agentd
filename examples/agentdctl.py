@@ -663,17 +663,17 @@ def start_tool_ask(state, args, access=None):
         raise ValueError(f"Usage: /{access} [--sandbox] [--workspace-bin ROOT] [--] DIR PROMPT")
     if not request.prompt:
         raise ValueError("Usage: /discover PROMPT")
-    options = dbus.Dictionary(signature="sv")
-    if request.sandbox_enabled:
-        options["sandbox"] = dbus.Boolean(True)
-        emit_line(state, "Sandbox discovery: /usr/local/bin → /usr/bin")
-    if request.workspace_roots:
-        options["workspace_roots"] = dbus.Array(request.workspace_roots, signature="s")
-        emit_line(state, "Workspace discovery: " + " → ".join(map(repr, request.workspace_roots)))
-    if request.sandbox_enabled or request.workspace_roots:
-        emit_line(state, "The provider receives matching paths for this turn. No programs are run.")
     fd = open_directory_fd(request.directory) if access else None
     try:
+        options = dbus.Dictionary(signature="sv")
+        if request.sandbox_enabled:
+            options["sandbox"] = dbus.Boolean(True)
+            emit_line(state, "Sandbox discovery: /usr/local/bin → /usr/bin")
+        if request.workspace_roots:
+            options["workspace_roots"] = dbus.Array(request.workspace_roots, signature="s")
+            emit_line(state, "Workspace discovery: " + " → ".join(map(repr, request.workspace_roots)))
+        if request.sandbox_enabled or request.workspace_roots:
+            emit_line(state, "The provider receives matching paths for this turn. No programs are run.")
         context = dbus.Array(chat["next_context"], signature="(sss)")
         if fd is not None:
             options["access"] = access
@@ -794,9 +794,9 @@ COMMAND_TABLE = [
     ("Chats & History", "/import", "/import FILE", "Import JSONL into empty chat via sealed memfd", False, cmd_import),
 
     ("Workspace & Runs", "/discover", "/discover PROMPT", "Find sandbox executables for one turn", False, cmd_discover),
-    ("Workspace & Runs", "/read", "/read [--sandbox] [--workspace-bin ROOT] DIR PROMPT", "Allow reads, listings and recursive search for one turn", False, cmd_read),
+    ("Workspace & Runs", "/read", "/read [--sandbox] [--workspace-bin ROOT] [--] DIR PROMPT", "Allow reads, listings and recursive search for one turn", False, cmd_read),
     ("Workspace & Runs", "/steps", "/steps N", "Tool calls per turn (1–10, default 5)", False, cmd_steps),
-    ("Workspace & Runs", "/write", "/write [--sandbox] [--workspace-bin ROOT] DIR PROMPT", "Allow reads, listings and recursive search; approve each write or edit", False, cmd_write),
+    ("Workspace & Runs", "/write", "/write [--sandbox] [--workspace-bin ROOT] [--] DIR PROMPT", "Allow reads, listings and recursive search; approve each write or edit", False, cmd_write),
     ("Workspace & Runs", "/approve", "/approve ID", "Approve pending write/edit within 120s", True, cmd_approve),
     ("Workspace & Runs", "/deny", "/deny ID", "Deny pending write/edit", True, cmd_deny),
     ("Workspace & Runs", "/amend", "/amend TEXT", "Queue a prompt amendment for active run", True, cmd_amend),

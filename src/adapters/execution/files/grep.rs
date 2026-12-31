@@ -7,7 +7,7 @@ use crate::configs::search::{MAX_LINE_BYTES, MAX_PREVIEW_BYTES};
 use std::io::Read;
 
 #[derive(serde::Serialize, PartialEq, Eq, PartialOrd, Ord)]
-struct GrepMatch {
+pub(super) struct GrepMatch {
     path: String,
     line: usize,
     preview: String,
@@ -19,11 +19,8 @@ impl Workspace {
         search: &ValidatedSearch<'_>,
         budget: &mut SearchBudget<'_>,
     ) -> Result<SearchReport, WorkspaceError> {
-        let include = search
-            .include()
-            .map(glob::compile_glob_pattern)
-            .transpose()?;
-        let mut results = SearchResults::<GrepMatch>::new(search.limit());
+        let include = search.include().map(glob::compile).transpose()?;
+        let mut results = SearchResults::matches(search.limit());
         let mut scanner = LineScanner::default();
         let reason = self.walk_files(search.root(), budget, |entry, budget| {
             if include
@@ -113,10 +110,6 @@ impl LineScanner {
     fn decode_line(bytes: &[u8]) -> Result<&str, SearchStopReason> {
         std::str::from_utf8(bytes).map_err(|_| SearchStopReason::Skipped)
     }
-}
-
-impl super::search::SearchItem for GrepMatch {
-    const KEY: &'static str = "matches";
 }
 
 impl GrepMatch {

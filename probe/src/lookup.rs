@@ -49,7 +49,7 @@ impl SearchInventory {
 
     fn search_roots(&self, name: &str, roots: &[impl AsRef<Path>]) -> io::Result<u8> {
         for (index, root) in roots.iter().enumerate() {
-            match self.is_executable(root.as_ref().join(name)) {
+            match self.check_candidate(root.as_ref().join(name)) {
                 Ok(true) => return Ok(u8::try_from(index + 1).expect("at most eight roots")),
                 Ok(false) => continue,
                 Err(error)
@@ -66,7 +66,7 @@ impl SearchInventory {
         Ok(NOT_FOUND)
     }
 
-    fn is_executable(&self, mut path: PathBuf) -> io::Result<bool> {
+    fn check_candidate(&self, mut path: PathBuf) -> io::Result<bool> {
         for _ in 0..=MAX_SYMLINKS {
             let Some((base, relative)) = self.allowed_path(&path) else {
                 return Ok(false);

@@ -57,14 +57,14 @@ impl DiscoveryReport {
                     report.errors.insert(inventory.name(), code);
                     entry
                 }
-                Ok(lookups) => report.program_paths(inventory, names, lookups),
+                Ok(lookups) => report.encode_inventory(inventory, names, lookups),
             };
             report.inventories.insert(inventory.name().into(), entries);
         }
         report
     }
 
-    fn program_paths(
+    fn encode_inventory(
         &mut self,
         inventory: InventoryKind<'_>,
         names: &[&str],

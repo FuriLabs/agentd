@@ -27,7 +27,7 @@ impl<'a> DiscoveryRequest<'a> {
         Some(Self { names, inventories })
     }
 
-    pub(super) fn encoded_results(&self) -> Vec<u8> {
+    pub(super) fn run(&self) -> Vec<u8> {
         self.inventories
             .iter()
             .flat_map(|inventory| inventory.search(self.names))

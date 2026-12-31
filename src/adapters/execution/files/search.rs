@@ -23,21 +23,26 @@ impl std::io::Write for ByteCount {
     }
 }
 
-pub(super) trait SearchItem: serde::Serialize + Ord {
-    const KEY: &'static str;
+impl SearchResults<String> {
+    pub fn paths(limit: usize) -> Self {
+        Self::new("paths", limit)
+    }
 }
 
-impl SearchItem for String {
-    const KEY: &'static str = "paths";
+impl SearchResults<super::grep::GrepMatch> {
+    pub fn matches(limit: usize) -> Self {
+        Self::new("matches", limit)
+    }
 }
 
 pub(super) struct SearchResults<T> {
+    key: &'static str,
     items: Vec<T>,
     limit: usize,
     serialized_bytes: usize,
 }
 
-impl<T: SearchItem> SearchResults<T> {
+impl<T: serde::Serialize + Ord> SearchResults<T> {
     // A late binary marker invalidates this file's items, not the I/O already spent.
     pub fn collect_file(
         &mut self,
@@ -53,13 +58,14 @@ impl<T: SearchItem> SearchResults<T> {
         result
     }
 
-    pub fn new(limit: usize) -> Self {
+    fn new(key: &'static str, limit: usize) -> Self {
         // Reserve the longest possible status before taking the first item.
         let serialized_bytes =
-            json!({(T::KEY):[],"complete":false,"reason":SearchStopReason::ResultBytes.code()})
+            json!({(key):[],"complete":false,"reason":SearchStopReason::ResultBytes.code()})
                 .to_string()
                 .len();
         Self {
+            key,
             items: Vec::new(),
             limit,
             serialized_bytes,
@@ -85,7 +91,7 @@ impl<T: SearchItem> SearchResults<T> {
     pub fn finish(mut self, reason: Option<SearchStopReason>) -> SearchReport {
         self.items.sort_unstable();
         let count = u32::try_from(self.items.len()).expect("search result limit fits in u32");
-        let mut output = json!({(T::KEY):self.items,"complete":reason.is_none()});
+        let mut output = json!({(self.key):self.items,"complete":reason.is_none()});
         if let Some(reason) = reason {
             output["reason"] = json!(reason.code());
         }
@@ -181,7 +187,7 @@ mod tests {
 
     #[test]
     fn exact_byte_fit_keeps_the_last_path_and_the_overflow_status() {
-        let mut results = SearchResults::<String>::new(30);
+        let mut results = SearchResults::paths(30);
         let path = "\"".repeat(2000);
         results.push(path).unwrap();
         let remaining = MAX_RESULT_BYTES - results.serialized_bytes;
@@ -193,7 +199,7 @@ mod tests {
 
     #[test]
     fn escaped_first_hit_must_fit_with_the_partial_status() {
-        let mut results = SearchResults::<String>::new(30);
+        let mut results = SearchResults::paths(30);
         let reason = results.push("\u{1}".repeat(MAX_PATH_BYTES)).unwrap_err();
         let output = results.finish(Some(reason)).json;
         assert_eq!(

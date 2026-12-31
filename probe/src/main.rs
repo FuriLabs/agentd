@@ -20,6 +20,6 @@ fn run() -> io::Result<()> {
         .map(|arg| arg.into_string().map_err(|_| io::ErrorKind::InvalidInput))
         .collect::<Result<Vec<_>, _>>()?;
     let request = request::DiscoveryRequest::parse(&args).ok_or(io::ErrorKind::InvalidInput)?;
-    access::check_execute_access_support()?;
-    io::stdout().write_all(&request.encoded_results())
+    access::check_support()?;
+    io::stdout().write_all(&request.run())
 }

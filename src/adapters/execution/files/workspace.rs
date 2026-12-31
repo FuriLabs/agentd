@@ -58,29 +58,27 @@ impl Workspace {
         let Some(ToolOperation::File(operation)) = tool.parse_arguments(request.arguments()) else {
             return Err(WorkspaceError::Arguments);
         };
-        let text = match operation {
+        let success = |text| ToolExecution::from(ToolOutcome::Succeeded(text));
+        match operation {
             FileOperation::Read {
                 path,
                 offset,
                 limit,
-            } => self.read(path, offset, limit),
+            } => self.read(path, offset, limit).map(success),
             FileOperation::Glob(args) => {
                 let search = ValidatedSearch::for_glob(&args)?;
-                return self
-                    .glob(&search, &mut super::traversal::SearchBudget::new(cancelled))
-                    .map(Into::into);
+                self.glob(&search, &mut super::traversal::SearchBudget::new(cancelled))
+                    .map(Into::into)
             }
             FileOperation::Grep(args) => {
                 let search = ValidatedSearch::for_grep(&args)?;
-                return self
-                    .grep(&search, &mut super::traversal::SearchBudget::new(cancelled))
-                    .map(Into::into);
+                self.grep(&search, &mut super::traversal::SearchBudget::new(cancelled))
+                    .map(Into::into)
             }
-            FileOperation::List { path } => self.list(path),
-            FileOperation::Write { path, content } => self.write(path, content),
-            FileOperation::Edit { path, old, new } => self.edit(path, old, new),
-        }?;
-        Ok(ToolOutcome::Succeeded(text).into())
+            FileOperation::List { path } => self.list(path).map(success),
+            FileOperation::Write { path, content } => self.write(path, content).map(success),
+            FileOperation::Edit { path, old, new } => self.edit(path, old, new).map(success),
+        }
     }
 
     fn open(&self, path: &Path, flags: OFlags) -> Result<File, WorkspaceError> {

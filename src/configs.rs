@@ -90,6 +90,7 @@ pub mod files {
 }
 
 pub mod discovery {
+    pub use agentd_probe::{MAX_PROGRAM_NAME_BYTES, MAX_PROGRAMS};
     pub const WALL_TIME: std::time::Duration = std::time::Duration::from_secs(5);
     pub const MEMORY_BYTES: u64 = 64 * 1024 * 1024;
     pub const PROCESSES: u32 = 16;

@@ -11,6 +11,7 @@ use crate::core::{
 };
 use crate::engine::ports::tools::{AuthorizationError, ToolExecution, ToolExecutor, ToolSummary};
 use crate::engine::runs::RunId;
+use serde_json::Value;
 use std::collections::HashMap;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -86,21 +87,28 @@ impl ToolAnnouncement {
     ) -> Result<HashMap<String, OwnedVariant>, AuthorizationError> {
         let mut arguments = HashMap::with_capacity(request.arguments().len());
         for (key, value) in request.arguments() {
-            let argument = if let Some(values) = value.as_array() {
-                let names = values
-                    .iter()
-                    .map(serde_json::Value::as_str)
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or(AuthorizationError::InvalidArgument)?;
-                OwnedVariant::try_from(zbus::Variant::from(names))
-                    .map_err(|_| AuthorizationError::InvalidArgument)?
-            } else if let Some(text) = value.as_str() {
-                OwnedVariant::from(zbus::Str::from(text.to_owned()))
-            } else if let Some(unsigned) = value.as_u64() {
-                OwnedVariant::from(unsigned)
-            } else {
-                // Invalid search limits still get a paired, correctable tool result.
-                OwnedVariant::from(value.as_i64().ok_or(AuthorizationError::InvalidArgument)?)
+            let argument = match value {
+                Value::Array(values) => {
+                    let names = values
+                        .iter()
+                        .map(serde_json::Value::as_str)
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or(AuthorizationError::InvalidArgument)?;
+                    OwnedVariant::try_from(zbus::Variant::from(names))
+                        .map_err(|_| AuthorizationError::InvalidArgument)?
+                }
+                Value::String(text) => OwnedVariant::from(zbus::Str::from(text.clone())),
+                Value::Number(number) => {
+                    // Negative limits are correctable tool errors.
+                    if let Some(unsigned) = number.as_u64() {
+                        OwnedVariant::from(unsigned)
+                    } else {
+                        OwnedVariant::from(
+                            number.as_i64().ok_or(AuthorizationError::InvalidArgument)?,
+                        )
+                    }
+                }
+                _ => return Err(AuthorizationError::InvalidArgument),
             };
             arguments.insert(key.clone(), argument);
         }

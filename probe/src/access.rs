@@ -3,7 +3,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd};
 
 // Even a batch of misses requires kernel support for effective access checks.
-pub(super) fn check_execute_access_support() -> io::Result<()> {
+pub(super) fn check_support() -> io::Result<()> {
     let root = openat2(
         CWD,
         "/",

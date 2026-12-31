@@ -42,8 +42,8 @@ impl ProviderProtocol {
                 (fields, json!(["path", "pattern"]))
             }
             Tool::Which => (
-                json!({"programs":{"type":"array","minItems":1,"maxItems":agentd_probe::MAX_PROGRAMS,"uniqueItems":true,
-                "items":{"type":"string","minLength":1,"maxLength":agentd_probe::MAX_PROGRAM_NAME_BYTES,"pattern":"^[A-Za-z0-9_][A-Za-z0-9_.+-]*$"}}}),
+                json!({"programs":{"type":"array","minItems":1,"maxItems":crate::configs::discovery::MAX_PROGRAMS,"uniqueItems":true,
+                "items":{"type":"string","minLength":1,"maxLength":crate::configs::discovery::MAX_PROGRAM_NAME_BYTES,"pattern":"^[A-Za-z0-9_][A-Za-z0-9_.+-]*$"}}}),
                 json!(["programs"]),
             ),
             Tool::Patch | Tool::Question | Tool::Skill | Tool::Shell => {
