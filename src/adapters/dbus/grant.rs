@@ -76,7 +76,7 @@ impl RunToolGrant {
             return Ok(None);
         };
         // Empty arrays must still have the requested element type.
-        if value.value_signature().to_string() != signature {
+        if value.value_signature() != signature {
             return Err(Self::invalid_options());
         }
         T::try_from(value)

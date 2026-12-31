@@ -17,7 +17,7 @@ impl<'a> DiscoveryRequest<'a> {
         }
 
         let mut inventories = match sandbox.as_str() {
-            "1" => vec![SearchInventory::sandbox()],
+            "1" => vec![SearchInventory::Sandbox],
             "0" if !roots.is_empty() => Vec::new(),
             _ => return None,
         };

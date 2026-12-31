@@ -106,7 +106,7 @@ impl<'a> ExecutableDiscovery<'a> {
 
     pub(crate) fn discover(
         &self,
-        names: &[String],
+        names: &[&str],
         cancelled: &dyn Fn() -> bool,
     ) -> ProbeResponse<'a> {
         let mut inventories = Vec::with_capacity(2);
@@ -186,7 +186,7 @@ impl Bubblewrap {
     fn discover_executables<'a>(
         &self,
         discovery: &ExecutableDiscovery<'a>,
-        names: &[String],
+        names: &[&str],
         inventories: &[InventoryKind<'a>],
         cancelled: &dyn Fn() -> bool,
     ) -> Result<ProbeResponse<'a>, DiscoveryError> {
@@ -197,7 +197,8 @@ impl Bubblewrap {
         args.extend(
             names
                 .iter()
-                .chain(discovery.workspace_roots)
+                .copied()
+                .chain(discovery.workspace_roots.iter().map(String::as_str))
                 .map(OsString::from),
         );
         let task = SandboxTask {
@@ -295,7 +296,7 @@ mod tests {
         ] {
             let results = ExecutableDiscovery::new(Some(&grant), system, &roots)
                 .unwrap()
-                .discover(&["true".into(), "missing-1234".into()], &|| false);
+                .discover(&["true", "missing-1234"], &|| false);
             assert_eq!(
                 results.inventories.len(),
                 usize::from(system) + usize::from(!roots.is_empty())

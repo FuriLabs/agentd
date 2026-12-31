@@ -16,7 +16,7 @@ pub const MAX_WORKSPACE_ROOTS: usize = 8;
 pub const MAX_PROGRAM_NAME_BYTES: usize = 64;
 const MAX_ROOT_BYTES: usize = 160;
 
-fn is_bounded_and_unique(items: &[String], maximum: usize) -> bool {
+fn is_bounded_and_unique<T: PartialEq>(items: &[T], maximum: usize) -> bool {
     items.len() <= maximum
         && items
             .iter()
@@ -35,10 +35,11 @@ pub fn are_valid_workspace_roots(roots: &[String]) -> bool {
 }
 
 /// Accept a nonempty batch of distinct ASCII basenames.
-pub fn are_valid_program_names(names: &[String]) -> bool {
+pub fn are_valid_program_names<T: AsRef<str> + PartialEq>(names: &[T]) -> bool {
     !names.is_empty()
         && is_bounded_and_unique(names, MAX_PROGRAMS)
         && names.iter().all(|name| {
+            let name = name.as_ref();
             (1..=MAX_PROGRAM_NAME_BYTES).contains(&name.len())
                 && name.bytes().enumerate().all(|(i, b)| {
                     b.is_ascii_alphanumeric() || b == b'_' || (i > 0 && b".+-".contains(&b))
@@ -62,9 +63,9 @@ mod tests {
         assert!(!are_valid_workspace_roots(&["界".repeat(54)]));
         assert!(are_valid_program_names(&["a+.-".into(), "_".repeat(64)]));
         for name in ["", "-x", ".x", "a/b", "é", "x y"] {
-            assert!(!are_valid_program_names(&[name.into()]));
+            assert!(!are_valid_program_names(&[name]));
         }
-        assert!(!are_valid_program_names(&["x".into(), "x".into()]));
-        assert!(!are_valid_program_names(&[]));
+        assert!(!are_valid_program_names(&["x", "x"]));
+        assert!(!are_valid_program_names::<&str>(&[]));
     }
 }

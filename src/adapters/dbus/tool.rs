@@ -262,7 +262,7 @@ impl ToolExecutor for ChatToolExecutor {
             else {
                 return ToolExecution::client_failure("invalid discovery arguments");
             };
-            let names = args.names().map(str::to_owned).collect::<Vec<_>>();
+            let names = args.names().collect::<Vec<_>>();
             return match self.grant.discovery() {
                 Some(discovery) => discovery.which(&names, cancelled),
                 None => ToolExecution::client_failure("discovery not granted"),

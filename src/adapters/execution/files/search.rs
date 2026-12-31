@@ -11,6 +11,18 @@ pub(super) struct SearchReport {
     pub reason: Option<SearchStopReason>,
 }
 
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) trait SearchItem: serde::Serialize + Ord {
     const KEY: &'static str;
 }
@@ -55,9 +67,9 @@ impl<T: SearchItem> SearchResults<T> {
     }
 
     pub fn push(&mut self, item: T) -> Result<(), SearchStopReason> {
-        let size = serde_json::to_vec(&item)
-            .map_err(|_| SearchStopReason::Skipped)?
-            .len();
+        let mut count = ByteCount(0);
+        serde_json::to_writer(&mut count, &item).map_err(|_| SearchStopReason::Skipped)?;
+        let size = count.0;
         let comma = usize::from(!self.items.is_empty());
         if size + comma > MAX_RESULT_BYTES - self.serialized_bytes {
             return Err(SearchStopReason::ResultBytes);

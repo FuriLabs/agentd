@@ -13,15 +13,11 @@ const MAX_SYMLINKS: usize = 40;
 const NOT_FOUND: u8 = 0;
 
 pub(super) enum SearchInventory {
-    Sandbox([PathBuf; SANDBOX_SEARCH_ROOTS.len()]),
+    Sandbox,
     Workspace(Vec<PathBuf>),
 }
 
 impl SearchInventory {
-    pub(super) fn sandbox() -> Self {
-        Self::Sandbox(SANDBOX_SEARCH_ROOTS.map(PathBuf::from))
-    }
-
     pub(super) fn workspace(roots: &[String]) -> Self {
         Self::Workspace(
             roots
@@ -45,13 +41,15 @@ impl SearchInventory {
     }
 
     fn first_match(&self, name: &str) -> io::Result<u8> {
-        let roots = match self {
-            Self::Sandbox(paths) => paths.as_slice(),
-            Self::Workspace(paths) => paths.as_slice(),
-        };
+        match self {
+            Self::Sandbox => self.search_roots(name, &SANDBOX_SEARCH_ROOTS),
+            Self::Workspace(paths) => self.search_roots(name, paths),
+        }
+    }
 
+    fn search_roots(&self, name: &str, roots: &[impl AsRef<Path>]) -> io::Result<u8> {
         for (index, root) in roots.iter().enumerate() {
-            match self.is_executable(root.join(name)) {
+            match self.is_executable(root.as_ref().join(name)) {
                 Ok(true) => return Ok(u8::try_from(index + 1).expect("at most eight roots")),
                 Ok(false) => continue,
                 Err(error)
