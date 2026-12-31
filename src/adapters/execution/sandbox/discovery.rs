@@ -7,6 +7,9 @@ use std::{fs::File, io, os::unix::fs::MetadataExt};
 #[cfg(test)]
 pub(crate) mod fixture;
 
+#[cfg(all(feature = "dev-probe", not(debug_assertions)))]
+compile_error!("dev-probe is only available in debug builds");
+
 pub(crate) struct ExecutableDiscovery<'a> {
     workspace: Option<&'a Workspace>,
     sandbox_enabled: bool,
@@ -136,8 +139,13 @@ impl<'a> ExecutableDiscovery<'a> {
 
 impl Bubblewrap {
     fn open_trusted_probe() -> io::Result<File> {
-        #[cfg(not(test))]
+        #[cfg(all(not(test), not(feature = "dev-probe")))]
         let (path, owner) = ("/usr/libexec/agentd-probe", 0);
+        #[cfg(all(not(test), feature = "dev-probe"))]
+        let (path, owner) = (
+            std::env::current_exe()?.with_file_name("agentd-probe"),
+            std::fs::metadata("/proc/self")?.uid(),
+        );
         #[cfg(test)]
         let (path, owner) = (
             fixture::probe_path(),

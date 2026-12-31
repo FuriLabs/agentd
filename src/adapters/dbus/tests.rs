@@ -947,7 +947,7 @@ fn workspace_turn_rejects_unknown_access_and_context_before_admission() {
 }
 
 #[test]
-fn read_failures_do_not_expose_os_diagnostics_in_completion_signals() {
+fn read_failures_keep_os_diagnostics_out_of_signals_provider_and_history() {
     with_agent(async |client| {
         client.open(None).await;
         let workspace = TestWorkspace::new();
@@ -975,7 +975,12 @@ fn read_failures_do_not_expose_os_diagnostics_in_completion_signals() {
             SignalFields::from([("error".into(), zbus::Str::from("tool failed").into())])
         );
         assert_eq!(Client::answer(&chat, &run, &mut done).await, "Unavailable.");
-        server.join().unwrap();
+        let requests = server.join().unwrap();
+        let history = String::from_utf8(client.export().await.unwrap()).unwrap();
+        for text in [requests[1].to_string(), history] {
+            assert!(text.contains("file or directory not found"));
+            assert!(!text.contains("os error"));
+        }
     });
 }
 

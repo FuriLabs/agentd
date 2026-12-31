@@ -24,6 +24,78 @@ fn invalid_batches_fail_without_partial_output() {
 }
 
 #[test]
+fn sandbox_follows_packaged_links_but_does_not_search_library_directories() {
+    let root = std::env::temp_dir().join(format!("probe-usr-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    for dir in [
+        "bin",
+        "local/bin",
+        "lib",
+        "lib64",
+        "libexec/tools",
+        "workspace/bin",
+    ] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let program = root.join("libexec/tools/private");
+    fs::write(&program, "").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o111)).unwrap();
+    symlink("../libexec/tools/private", root.join("bin/relative")).unwrap();
+    symlink(
+        "/usr/libexec/tools/private",
+        root.join("local/bin/absolute"),
+    )
+    .unwrap();
+    symlink("../../usr/libexec/tools/private", root.join("bin/escape")).unwrap();
+    symlink(
+        "/usr/libexec/tools/private",
+        root.join("workspace/bin/absolute"),
+    )
+    .unwrap();
+    let output = Command::new("bwrap")
+        .args([
+            "--ro-bind",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--ro-bind",
+        ])
+        .arg(&root)
+        .args([
+            "/usr",
+            "--ro-bind",
+            "/usr/lib",
+            "/usr/lib",
+            "--ro-bind-try",
+            "/usr/lib64",
+            "/usr/lib64",
+            "--ro-bind",
+        ])
+        .arg(root.join("workspace"))
+        .args([
+            "/workspace",
+            "--ro-bind",
+            env!("CARGO_BIN_EXE_agentd-probe"),
+            "/probe",
+            "/probe",
+            "1",
+            "4",
+            "relative",
+            "absolute",
+            "private",
+            "escape",
+            "bin",
+        ])
+        .output()
+        .unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, [2, 1, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
 fn search_is_ordered_and_never_runs_candidates() {
     let root = std::env::temp_dir().join(format!("probe-{}", std::process::id()));
     fs::create_dir(&root).unwrap();

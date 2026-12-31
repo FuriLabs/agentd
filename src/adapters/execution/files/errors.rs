@@ -19,7 +19,7 @@ pub(super) enum WorkspaceError {
     InvalidGlob,
     #[error("use a limit from 1 to {}", crate::configs::search::MAX_LIMIT)]
     SearchLimit,
-    #[error("file published but directory sync failed: {0}")]
+    #[error("file published, but durability could not be confirmed")]
     Published(#[source] io::Error),
     #[error("tool unavailable for this workspace")]
     Unavailable,
@@ -37,8 +37,19 @@ pub(super) enum WorkspaceError {
     NotUnique,
     #[error("file changed during edit")]
     Changed,
-    #[error("{0}")]
+    #[error("{}", workspace_io_message(.0))]
     Io(#[from] io::Error),
+}
+
+fn workspace_io_message(error: &io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::NotFound => "file or directory not found",
+        io::ErrorKind::PermissionDenied => "access denied",
+        io::ErrorKind::AlreadyExists => "file already exists",
+        io::ErrorKind::NotADirectory => "expected a directory",
+        io::ErrorKind::IsADirectory => "expected a regular file",
+        _ => "workspace operation failed",
+    }
 }
 
 impl From<rustix::io::Errno> for WorkspaceError {

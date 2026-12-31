@@ -9,6 +9,7 @@ use std::{
 };
 
 const WORKSPACE: &str = "/workspace";
+const SYSTEM_TREE: &str = "/usr";
 const MAX_SYMLINKS: usize = 40;
 const NOT_FOUND: u8 = 0;
 
@@ -81,16 +82,20 @@ impl SearchInventory {
     }
 
     fn allowed_path<'a>(&self, path: &'a Path) -> Option<(&'static Path, &'a Path)> {
-        let workspace = matches!(self, Self::Workspace(_)).then_some(WORKSPACE);
-        SANDBOX_SEARCH_ROOTS
-            .into_iter()
-            .chain(workspace)
-            .map(Path::new)
-            .find_map(|base| {
-                path.strip_prefix(base)
-                    .ok()
-                    .map(|relative| (base, relative))
-            })
+        // Packaged commands may link outside bin. Workspace links retain
+        // their narrower system allowlist, even on a combined grant.
+        let beneath = |root: &'static str| {
+            let base = Path::new(root);
+            path.strip_prefix(base)
+                .ok()
+                .map(|relative| (base, relative))
+        };
+        match self {
+            Self::Sandbox => beneath(SYSTEM_TREE),
+            Self::Workspace(_) => {
+                beneath(WORKSPACE).or_else(|| SANDBOX_SEARCH_ROOTS.into_iter().find_map(beneath))
+            }
+        }
     }
 }
 

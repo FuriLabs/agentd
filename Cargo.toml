@@ -9,6 +9,9 @@ publish = false
 [workspace]
 members = ["probe"]
 
+[features]
+dev-probe = []
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

@@ -12,6 +12,17 @@ fn grant(root: &TestWorkspace, access: WorkspaceAccess) -> Workspace {
     Workspace::new(File::open(&root.0).unwrap().into(), access).unwrap()
 }
 
+#[test]
+fn sync_failure_stays_uncertain_without_disclosing_the_source() {
+    let error = super::WorkspaceError::Published(std::io::Error::other("private diagnostic"));
+    let execution = crate::engine::ports::tools::ToolExecution::from(error);
+    let ToolOutcome::Uncertain(message) = execution.outcome else {
+        panic!("a published write must not be retried as a failure");
+    };
+    assert!(message.contains("published"));
+    assert!(!message.contains("private diagnostic"));
+}
+
 fn call(workspace: &mut Workspace, name: &str, args: Value) -> ToolOutcome {
     let Value::Object(args) = args else {
         panic!("expected object")
